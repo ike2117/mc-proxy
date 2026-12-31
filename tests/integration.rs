@@ -845,3 +845,197 @@ async fn fe_prefix_preserves_violation_reason_and_ttl() -> Result<()> {
     }
     Ok(())
 }
+
+const JOIN: &[u8] = b"GET /v1/join?id=1 HTTP/1.1\r\nHost: 192.0.2.1:19132\r\n\r\n";
+const OFFER: &[u8] = b"POST /v1/join/1 HTTP/1.1\r\nContent-Length: 3\r\n\r\nv=0";
+const HELLO: &[u8] = &[0x16, 3, 1, 0, 5, 1, 0, 0, 1, 3];
+/// Returns the proxy, its signaling address and the mock Geyser.
+async fn signaling(extra: &str) -> Result<(Server, SocketAddr, TcpListener)> {
+    let geyser = TcpListener::bind(LOCAL).await?;
+    let addr = TcpListener::bind(LOCAL).await?.local_addr()?;
+    let s = Server::run(&format!(
+        "{extra}\n[[signaling_routes]]\nname='bedrock'\nlisten_addr='{addr}'\ntarget='{}'\nproxy_protocol=true",
+        geyser.local_addr()?
+    ))
+    .await?;
+    Ok((s, addr, geyser))
+}
+/// Sends the bytes and expects a close that never reached the backend.
+async fn refused(s: &Server, addr: SocketAddr, geyser: &TcpListener, raw: &[u8]) -> Result<bool> {
+    let mut c = TcpStream::connect(addr).await?;
+    c.write_all(raw).await?;
+    let result = timeout(WAIT, c.read(&mut [0])).await?;
+    assert!(matches!(result, Ok(0) | Err(_)));
+    assert!(timeout(QUIET, geyser.accept()).await.is_err());
+    Ok(s.fw.active_ban_count().await? > 0)
+}
+#[tokio::test]
+async fn signaling_replays_with_ppv2_and_keeps_the_connection() -> Result<()> {
+    let (s, addr, geyser) = signaling("").await?;
+    let mut c = TcpStream::connect(addr).await?;
+    // A head split across segments arrives whole.
+    c.write_all(&JOIN[..7]).await?;
+    sleep(QUIET).await;
+    c.write_all(&JOIN[7..]).await?;
+    let (mut b, _) = timeout(WAIT, geyser.accept()).await??;
+    let mut out = vec![0; 28 + JOIN.len()];
+    timeout(WAIT, b.read_exact(&mut out)).await??;
+    check_header(&out, c.local_addr()?, addr, 17);
+    assert_eq!(&out[28..], JOIN);
+    b.write_all(b"motd").await?;
+    let mut reply = [0; 4];
+    timeout(WAIT, c.read_exact(&mut reply)).await??;
+    assert_eq!(&reply, b"motd");
+    // The offer follows on the same connection without a second header.
+    c.write_all(OFFER).await?;
+    let mut out = vec![0; OFFER.len()];
+    timeout(WAIT, b.read_exact(&mut out)).await??;
+    assert_eq!(out, OFFER);
+    let status = client(&s.sock, Request::Status).await?;
+    assert_eq!(status["data"]["active_signaling"], 1);
+    // One connection cannot send joins without end.
+    c.write_all(&[b'x'; 64 * 1024]).await?;
+    let mut rest = Vec::new();
+    timeout(WAIT, b.read_to_end(&mut rest)).await??;
+    assert_eq!(rest.len(), 64 * 1024 - OFFER.len());
+    assert_eq!(s.fw.active_ban_count().await?, 0);
+    s.close().await
+}
+#[tokio::test]
+async fn tls_probe_ends_cleanly_and_is_never_banned() -> Result<()> {
+    let (s, addr, geyser) =
+        signaling("[limits]\nsignaling_burst=100\nsignaling_timeout_ms=80").await?;
+    for size in [HELLO.len(), 1800, 9000] {
+        let mut hello = HELLO.to_vec();
+        hello.resize(size, 7);
+        let mut c = TcpStream::connect(addr).await?;
+        c.write_all(&hello).await?;
+        // EOF, not a reset. Clients fall back to HTTP on the same port only after this.
+        assert_eq!(timeout(WAIT, c.read(&mut [0])).await??, 0);
+        drop(c);
+    }
+    assert!(!refused(&s, addr, &geyser, &HELLO[..1]).await?);
+    assert!(!refused(&s, addr, &geyser, b"").await?);
+    drop(TcpStream::connect(addr).await?);
+    for _ in 0..30 {
+        assert!(!refused(&s, addr, &geyser, HELLO).await?);
+    }
+    // The plaintext retry from the same address goes through.
+    let mut c = TcpStream::connect(addr).await?;
+    c.write_all(JOIN).await?;
+    timeout(WAIT, geyser.accept()).await??;
+    s.close().await
+}
+#[tokio::test]
+async fn signaling_bans_scanners_and_stalled_heads() -> Result<()> {
+    let huge = [&JOIN[..JOIN.len() - 2], &[b'x'; 9000]].concat();
+    for raw in [
+        &b"GET / HTTP/1.1\r\n\r\n"[..],
+        b"POST /v1/join HTTP/1.1\r\n\r\n",
+        b"CONNECT a:443 HTTP/1.1\r\n\r\n",
+        &OPEN,
+        &handshake(HOST, 1),
+        b"GET /v1/join HTTP/1.1\r\nHost: slow",
+        &huge,
+    ] {
+        let (s, addr, geyser) = signaling("[limits]\nsignaling_timeout_ms=80").await?;
+        assert!(refused(&s, addr, &geyser, raw).await?);
+        s.close().await?;
+    }
+    let (s, addr, geyser) = signaling("allowlist_cidrs=['127.0.0.1/32']").await?;
+    assert!(!refused(&s, addr, &geyser, b"GET / HTTP/1.1\r\n\r\n").await?);
+    s.close().await
+}
+#[tokio::test]
+async fn signaling_limits_drop_without_banning() -> Result<()> {
+    let (s, addr, geyser) = signaling("[limits]\nsignaling_burst=2").await?;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut c = TcpStream::connect(addr).await?;
+        c.write_all(JOIN).await?;
+        held.push((c, timeout(WAIT, geyser.accept()).await??));
+    }
+    for _ in 0..5 {
+        assert!(!refused(&s, addr, &geyser, JOIN).await?);
+    }
+    // Java has its own budget.
+    drop(s.login().await?);
+    s.close().await?;
+    let (s, addr, geyser) = signaling("[limits]\nmax_signaling_per_ip=1").await?;
+    let mut c = TcpStream::connect(addr).await?;
+    c.write_all(JOIN).await?;
+    let backend = timeout(WAIT, geyser.accept()).await??;
+    assert!(!refused(&s, addr, &geyser, JOIN).await?);
+    drop((c, backend));
+    sleep(QUIET).await;
+    let mut c = TcpStream::connect(addr).await?;
+    c.write_all(JOIN).await?;
+    timeout(WAIT, geyser.accept()).await??;
+    s.close().await
+}
+#[tokio::test]
+async fn signaling_geo_policy_and_target_reload() -> Result<()> {
+    let (s, addr, geyser) = signaling("[geoip]\nasn_mode='blocklist'\nasns=[123]").await?;
+    assert!(refused(&s, addr, &geyser, b"").await?);
+    s.close().await?;
+    let (s, addr, geyser) = signaling("").await?;
+    let raw = fs::read_to_string(&s.path)?;
+    let new = TcpListener::bind(LOCAL).await?;
+    let next = raw.replace(
+        &geyser.local_addr()?.to_string(),
+        &new.local_addr()?.to_string(),
+    );
+    fs::write(&s.path, &next)?;
+    s.app.reload().await?;
+    let mut c = TcpStream::connect(addr).await?;
+    c.write_all(JOIN).await?;
+    timeout(WAIT, new.accept()).await??;
+    // Moving a listener needs a restart. Sharing one is invalid.
+    for other in ["127.0.0.9:19132".to_string(), s.addr.to_string()] {
+        fs::write(&s.path, next.replace(&addr.to_string(), &other))?;
+        assert!(s.app.reload().await.is_err());
+    }
+    s.close().await
+}
+#[tokio::test]
+async fn stun_route_forwards_only_ice_sessions() -> Result<()> {
+    let backend = UdpSocket::bind(LOCAL).await?;
+    let c = UdpSocket::bind(LOCAL).await?;
+    let addr = UdpSocket::bind(LOCAL).await?.local_addr()?;
+    let route = format!(
+        "[[udp_routes]]\nname='nethernet'\nlisten_addr='{addr}'\ntarget='{}'\nproxy_protocol=true\nproxy_protocol_per_packet=true\nrequire_active_tcp=false\nvalidate_stun=true",
+        backend.local_addr()?
+    );
+    let s = Server::run(&route).await?;
+    c.connect(addr).await?;
+    let mut buf = [0; 128];
+    let mut check = vec![0, 1, 0, 32, 0x21, 0x12, 0xa4, 0x42];
+    check.extend([7; 12]);
+    check.extend(b"\0\x06\0\x03a:b\0\0\x08\0\x14");
+    check.extend([9; 20]);
+    for bad in [&OPEN[..], &[22, 254, 253], &check[..51]] {
+        c.send(bad).await?;
+    }
+    assert!(timeout(QUIET, backend.recv(&mut buf)).await.is_err());
+    assert_eq!(
+        client(&s.sock, Request::Status).await?["data"]["active_udp"],
+        0
+    );
+    // DTLS flows once a check opened the session. Every datagram carries the header.
+    for data in [&check[..], &[22, 254, 253]] {
+        c.send(data).await?;
+        let (n, peer) = timeout(WAIT, backend.recv_from(&mut buf)).await??;
+        check_header(&buf, c.local_addr()?, addr, 18);
+        assert_eq!(&buf[28..n], data);
+        backend.send_to(b"raw", peer).await?;
+        assert_eq!(timeout(WAIT, c.recv(&mut buf)).await??, 3);
+    }
+    assert_eq!(s.fw.active_ban_count().await?, 0);
+    let both = fs::read_to_string(&s.path)?.replace(
+        "validate_stun=true",
+        "validate_stun=true\nvalidate_raknet_magic=true",
+    );
+    fs::write(&s.path, both)?;
+    assert!(s.app.reload().await.is_err());
+    s.close().await
+}

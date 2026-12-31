@@ -42,6 +42,10 @@ name="test"
 listen_addr="127.0.0.1:19132"
 target="127.0.0.1:19133"
 require_active_tcp=false
+[[signaling_routes]]
+name="signaling"
+listen_addr="127.0.0.1:19132"
+target="127.0.0.1:19134"
 TOML
 # A stale table and an existing set simulate a prior unclean shutdown.
 nft add table inet mc_stealth_proxy
@@ -104,6 +108,48 @@ with socket.create_connection(endpoint, timeout=1) as client:
 PYTHON
 cli unban 127.0.0.1
 cli status | grep '"active_bans":1'
+# The signaling port has the same rules. TLS probes end with EOF and no ban, while a
+# scanner is banned without seeing a disconnect and loses the Java port as well.
+docker run --rm -i --network "container:$namespace" --cap-drop ALL python:3.13-alpine python - <<'PYTHON'
+import socket
+
+def connect(ip, port=19132):
+    sock = socket.socket()
+    sock.bind((ip, 0))
+    sock.settimeout(1)
+    sock.connect(("127.0.0.1", port))
+    return sock
+
+def must_time_out(action, *args):
+    try:
+        action(*args)
+    except TimeoutError:
+        return
+    raise RuntimeError("unexpected traffic")
+
+hello = bytes([22, 3, 1, 7, 0]) + bytes(1792)
+for ip in ("127.0.0.20", "127.0.0.21"):
+    with connect(ip) as client:
+        client.sendall(hello)
+        assert client.recv(1) == b"", "TLS probe should end with EOF"
+with connect("127.0.0.22") as client:
+    client.sendall(b"GET / HTTP/1.1\r\n\r\n")
+    must_time_out(client.recv, 1)
+for port in (19132, 25565):
+    must_time_out(connect, "127.0.0.22", port)
+# Dynamic and external lists cover the port. The allowlist wins over both.
+for ip in ("127.0.0.2", "127.0.0.3"):
+    must_time_out(connect, ip)
+for _ in range(3):
+    with connect("127.0.0.1") as client:
+        client.sendall(b"GET / HTTP/1.1\r\n\r\n")
+        assert client.recv(1) == b"", "allowlisted client should close normally"
+# The SYN meter allows one connection and drops the second.
+with connect("127.0.0.23"):
+    must_time_out(connect, "127.0.0.23")
+PYTHON
+cli status | grep '"active_bans":2'
+cli unban 127.0.0.22
 docker kill --signal HUP "$proxy" >/dev/null
 sleep 1
 docker logs "$proxy" 2>&1 | grep -c 'configuration reloaded' | grep '^2$'

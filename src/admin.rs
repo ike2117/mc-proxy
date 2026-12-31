@@ -93,6 +93,7 @@ async fn command(app: &App, cmd: Request) -> Result<Value> {
                 "external_ranges": s.external.len(),
                 "active_tcp": app.active.total(),
                 "active_udp": app.udp.total(),
+                "active_signaling": app.signaling.total(),
                 "dry_run": s.config.dry_run
             }));
         }

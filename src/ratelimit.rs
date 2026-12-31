@@ -46,6 +46,9 @@ fn take<K: Eq + Hash>(
 }
 pub struct Rates {
     global: Bucket,
+    // Apart, so a signaling flood cannot use up the budget for Java connections.
+    signaling_global: Bucket,
+    signaling: LruCache<Ipv4Addr, Bucket>,
     status: LruCache<Ipv4Addr, Bucket>,
     login: LruCache<Ipv4Addr, Bucket>,
     names: LruCache<String, Bucket>,
@@ -56,15 +59,30 @@ impl Rates {
         let cap = NonZeroUsize::new(l.max_ratelimit_entries).unwrap_or(NonZeroUsize::MIN);
         Self {
             global: Bucket::full(l.global_conn_per_sec),
+            signaling_global: Bucket::full(l.global_conn_per_sec),
+            signaling: LruCache::new(cap),
             status: LruCache::new(cap),
             login: LruCache::new(cap),
             names: LruCache::new(cap),
             excess: LruCache::new(cap),
         }
     }
-    pub fn admit(&mut self, l: &Limits) -> bool {
-        self.global
-            .take(l.global_conn_per_sec, 1, l.global_conn_per_sec)
+    pub fn admit(&mut self, l: &Limits, signaling: bool) -> bool {
+        let bucket = if signaling {
+            &mut self.signaling_global
+        } else {
+            &mut self.global
+        };
+        bucket.take(l.global_conn_per_sec, 1, l.global_conn_per_sec)
+    }
+    /// Never bans. Every join and server list refresh opens an HTTPS probe and an HTTP
+    /// connection, and a ban would also cut off players in game behind the same address.
+    pub fn signaling(&mut self, l: &Limits, ip: Ipv4Addr) -> Result<(), Violation> {
+        let (n, burst) = (l.signaling_per_10s, l.signaling_burst);
+        if take(&mut self.signaling, ip, l, n, 10, burst) {
+            return Ok(());
+        }
+        Err(Violation("signaling_rate", 0))
     }
     pub fn excess(&mut self, l: &Limits, ip: Ipv4Addr) -> Violation {
         Violation(

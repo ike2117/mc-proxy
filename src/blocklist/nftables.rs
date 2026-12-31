@@ -100,7 +100,10 @@ fn selector(addr: SocketAddrV4, protocol: &str, outbound: bool) -> String {
 }
 
 fn rules(s: &mut String, c: &Config) -> Result<()> {
-    let tcp = selector(c.listen_addr, "tcp", false);
+    let tcp: Vec<_> = c
+        .tcp_listeners()
+        .map(|a| selector(a, "tcp", false))
+        .collect();
     let udp: Vec<_> = c
         .udp_routes
         .iter()
@@ -111,14 +114,14 @@ fn rules(s: &mut String, c: &Config) -> Result<()> {
         ("external_block_v4", "drop"),
         ("banned_v4", "drop"),
     ] {
-        for port in std::iter::once(&tcp).chain(&udp) {
+        for port in tcp.iter().chain(&udp) {
             writeln!(s, "add rule {TABLE} input ip saddr @{set} {port} {action}")?;
         }
     }
     let l = &c.limits;
     for (ports, name, rate, burst, state) in [
         (
-            std::slice::from_ref(&tcp),
+            tcp.as_slice(),
             "syn_flood_v4",
             format!("{}/minute", l.syn_per_3s * 20),
             l.syn_burst,
@@ -140,15 +143,21 @@ fn rules(s: &mut String, c: &Config) -> Result<()> {
             writeln!(s,"add rule {TABLE} input {port} {state} update @{name} {{ ip saddr limit rate over {rate} burst {burst} packets }} drop")?;
         }
     }
-    let output = selector(c.listen_addr, "tcp", true);
-    writeln!(
-        s,
-        "add rule {TABLE} output ip daddr @allowlist_v4 {output} accept"
-    )?;
-    writeln!(
-        s,
-        "add rule {TABLE} output ip daddr @banned_v4 {output} tcp flags & (fin | rst) != 0 drop"
-    )?;
+    silence(s, c)
+}
+// Hide the FIN or RST of a closing socket from banned addresses.
+fn silence(s: &mut String, c: &Config) -> Result<()> {
+    for addr in c.tcp_listeners() {
+        let port = selector(addr, "tcp", true);
+        writeln!(
+            s,
+            "add rule {TABLE} output ip daddr @allowlist_v4 {port} accept"
+        )?;
+        writeln!(
+            s,
+            "add rule {TABLE} output ip daddr @banned_v4 {port} tcp flags & (fin | rst) != 0 drop"
+        )?;
+    }
     Ok(())
 }
 
@@ -195,7 +204,7 @@ fn remove(s: &mut String, ip: Ipv4Addr) -> Result<()> {
 // nft 1.1.x otherwise caches *all* interval elements when evaluating edits
 // to a named set, including the entire external feed. Ending the transaction
 // with a specific chain query requests a terse cache without named set data.
-// The output chain always exists and its listing contains only two rules.
+// The output chain always exists and its listing contains only two rules per TCP listener.
 async fn commit_bans(mut script: String) -> Result<()> {
     writeln!(script, "list chain {TABLE} output")?;
     run(&script).await?;

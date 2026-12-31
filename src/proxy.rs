@@ -1,9 +1,13 @@
 use crate::ratelimit::Capacity;
-use crate::{config::Backend, mc_protocol::Frame, ppv2, App, RuntimeState};
+use crate::{
+    config::{Backend, Limits},
+    mc_protocol::Frame,
+    ppv2, signaling, App, RuntimeState,
+};
 use anyhow::Result;
 use std::{
     io::ErrorKind,
-    net::{SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::Arc,
     time::Duration,
 };
@@ -16,7 +20,7 @@ use tokio::{
 
 #[derive(Debug)]
 pub struct Violation(pub &'static str, pub u64);
-fn ms(n: usize) -> Duration {
+pub(crate) fn ms(n: usize) -> Duration {
     Duration::from_millis(n as u64)
 }
 fn transient_accept_error(kind: ErrorKind) -> bool {
@@ -25,7 +29,8 @@ fn transient_accept_error(kind: ErrorKind) -> bool {
         ErrorKind::Interrupted | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
     )
 }
-pub async fn listen(app: Arc<App>, tcp: TcpListener) -> Result<()> {
+/// Serves Java, or the signaling route with the given index.
+pub async fn listen(app: Arc<App>, tcp: TcpListener, route: Option<usize>) -> Result<()> {
     let mut jobs = JoinSet::new();
     loop {
         tokio::select! {
@@ -41,13 +46,19 @@ pub async fn listen(app: Arc<App>, tcp: TcpListener) -> Result<()> {
                     if !state.config.dry_run && state.firewall.blocked_in_userspace(*peer.ip()) {
                         continue;
                     }
-                    if jobs.len() >= 65536 || !app.rates.lock().admit(&state.config.limits) {
+                    let l = &state.config.limits;
+                    let cap = route.map_or(65536, |_| l.max_signaling_connections);
+                    if jobs.len() >= cap || !app.rates.lock().admit(l, route.is_some()) {
                         app.metrics.drop_one("global");
                         continue;
                     }
                     let shared = app.clone();
                     jobs.spawn(async move {
-                        if let Err(e) = handle(shared, socket, peer).await {
+                        let result = match route {
+                            Some(index) => signaling::handle(shared, socket, peer, index).await,
+                            None => handle(shared, socket, peer).await,
+                        };
+                        if let Err(e) = result {
                             tracing::debug!(%peer, %e, "TCP closed");
                         }
                     });
@@ -120,28 +131,54 @@ fn tune(stream: &TcpStream) -> Result<()> {
     socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive)?;
     Ok(())
 }
+/// Holds the socket until the ban commits, so that the kernel suppresses the FIN or RST.
+pub(crate) async fn deny(
+    app: &App,
+    client: TcpStream,
+    ip: Ipv4Addr,
+    Violation(reason, secs): Violation,
+) -> Result<()> {
+    app.metrics.drop_one(reason);
+    tracing::warn!(%ip,reason,"TCP denied");
+    if secs > 0 {
+        if let Err(e) = app.bans.submit(ip, secs).await {
+            tracing::error!(%ip, %e, "ban failed before disconnect");
+        }
+    }
+    drop(client);
+    Ok(())
+}
+pub(crate) async fn connect(
+    target: SocketAddrV4,
+    l: &Limits,
+    client: &TcpStream,
+) -> Result<TcpStream> {
+    let wait = ms(l.backend_connect_timeout_ms);
+    let server = timeout(wait, TcpStream::connect(target)).await??;
+    tune(client)?;
+    tune(&server)?;
+    Ok(server)
+}
+pub(crate) async fn header(
+    server: &mut TcpStream,
+    client: &TcpStream,
+    peer: SocketAddrV4,
+) -> Result<()> {
+    let SocketAddr::V4(local) = client.local_addr()? else {
+        anyhow::bail!("expected an IPv4 listener");
+    };
+    server.write_all(&ppv2::header(peer, local, false)).await?;
+    Ok(())
+}
 async fn handle(app: Arc<App>, mut client: TcpStream, peer: SocketAddrV4) -> Result<()> {
     let s = app.state.load_full();
     let ip = *peer.ip();
     let packets = match inspect(&app, &s, &mut client, peer).await {
         Ok(p) => p,
-        Err(Violation(reason, secs)) => {
-            app.metrics.drop_one(reason);
-            tracing::warn!(%ip,reason,"TCP denied");
-            if secs > 0 {
-                if let Err(e) = app.bans.submit(ip, secs).await {
-                    tracing::error!(%ip, %e, "ban failed before disconnect");
-                }
-            }
-            drop(client);
-            return Ok(());
-        }
+        Err(violation) => return deny(&app, client, ip, violation).await,
     };
     let backend = packets.route;
-    let wait = ms(s.config.limits.backend_connect_timeout_ms);
-    let mut server = timeout(wait, TcpStream::connect(backend.target)).await??;
-    tune(&client)?;
-    tune(&server)?;
+    let mut server = connect(backend.target, &s.config.limits, &client).await?;
     let Ok(_active) = app.active.acquire(ip, 65536, 65536) else {
         return Ok(());
     };
@@ -154,10 +191,7 @@ async fn handle(app: Arc<App>, mut client: TcpStream, peer: SocketAddrV4) -> Res
         Some(lease)
     };
     if backend.proxy_protocol {
-        let SocketAddr::V4(local) = client.local_addr()? else {
-            return Ok(());
-        };
-        server.write_all(&ppv2::header(peer, local, false)).await?;
+        header(&mut server, &client, peer).await?;
     }
     server.write_all(packets.first.raw()).await?;
     server.write_all(packets.second.raw()).await?;

@@ -5,7 +5,7 @@
 Build a high-performance, protocol-aware TCP & UDP reverse proxy in **Rust (`tokio`)** for vanilla, modded, and Bedrock (Geyser/Floodgate) Minecraft servers (Fabric, Forge, NeoForge, Paper, Velocity) plus proximity voice chat mods.
 
 * **Binary / Package Name:** `mc-proxy`
-* **Core Behavior:** Filter known-bad IPs/CIDRs at L4, inspect initial Minecraft TCP handshakes, GeoIP/ASN, and pre-encryption packets at L7 to detect scanners, ping floods, slowloris sockets, and login spam, and immediately push offending IPs into a Linux kernel blocklist (`nftables`) so all subsequent packets—and outbound `TCP FIN`/`RST` packets—are **silently dropped** with zero indication that a server exists. For UDP, support both **TCP-gated forwarding** (voice chat mods) and **RakNet-validated, PPv2-capable UDP session forwarding** (Geyser/Bedrock).
+* **Core Behavior:** Filter known-bad IPs/CIDRs at L4, inspect initial Minecraft TCP handshakes, GeoIP/ASN, and pre-encryption packets at L7 to detect scanners, ping floods, slowloris sockets, and login spam, and immediately push offending IPs into a Linux kernel blocklist (`nftables`) so all subsequent packets—and outbound `TCP FIN`/`RST` packets—are **silently dropped** with zero indication that a server exists. For UDP, support both **TCP-gated forwarding** (voice chat mods) and **validated, PPv2-capable UDP session forwarding** (Geyser/Bedrock over NetherNet, or RakNet for old clients). Relay **NetherNet HTTP signaling** over TCP for Geyser.
 * **Target Platform:** Linux Kernel 6.x LTS, multi-arch (`x86_64` and `aarch64`), IPv4-first (use `std::net::IpAddr`/`SocketAddr` in core interfaces so IPv6 is easy to add later).
 * **Deployment:** Multi-arch static binary running in a **distroless `FROM scratch`** Docker container with `network_mode: host`, `cap_drop: [ALL]`, `cap_add: [NET_ADMIN]`, `read_only: true`, and `no-new-privileges: true`.
 
@@ -93,7 +93,8 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
    * Check GeoIP/ASN policy (unless allowlisted); if blocked, silently drop the datagram (do **not** auto-ban on raw UDP).
    * **RakNet First-Packet Validation (`validate_raknet_magic = true`):** Before allocating an ephemeral backend UDP socket for a *new* session, verify the first datagram is at least `17` bytes and contains the 16-byte RakNet offline magic sequence (`00 ff ff 00 fe fe fe fe fd fd fd fd 12 34 56 78`) at the expected offset (bytes `1..17` for Open Connection Request 1 `0x05`, or bytes `9..25` for Unconnected Ping `0x01`/`0x02`). Silently drop anything else without allocating a socket or spawning a task—preventing spoofed UDP floods from exhausting file descriptors.
    * **PPv2 over UDP (`proxy_protocol = true`):** When forwarding to Geyser with this proxy's IP listed in `advanced.bedrock.haproxy-protocol-whitelisted-ips` (`10.10.0.1` over WireGuard; current Geyser has no Bedrock `use-haproxy-protocol` flag), prepend the 28-byte IPv4 PPv2 header with protocol byte `0x12` (`AF_INET` + `DGRAM`) to the first datagram of a new session (or every datagram if `proxy_protocol_per_packet = true`; default `false` for Geyser's session-initial PPv2).
-   * **RakNet only:** This mode does not support NetherNet, the only transport current Geyser enables by default. Current Geyser accepts RakNet only with `bedrock.transport: both`, and only from Bedrock clients that still use RakNet. See the README for the limitation and the Geyser settings.
+   * **NetherNet First-Packet Validation (`validate_stun = true`):** For Geyser's WebRTC port, open a session only for a well-formed STUN Binding Request with `USERNAME` and `MESSAGE-INTEGRITY` (`src/stun.rs`). Set `proxy_protocol_per_packet = true`. A route uses either this or `validate_raknet_magic`, not both.
+   * **NetherNet signaling (`[[signaling_routes]]`, `src/signaling.rs`):** Accept TCP on the Bedrock port with the same firewall rules, GeoIP/ASN policy and accept-rate cap as Java. Read the first request head within `signaling_timeout_ms`, at most 8,192 bytes. Only `GET /v1/join` and `POST /v1/join/<id>` pass. Then send PPv2 (`0x11`), replay the bytes and relay for at most 120 seconds and 64 KiB of client data. End a TLS handshake with `FIN` and **never ban it**: clients try HTTPS first and then retry over HTTP. See [NETHERNET-PLAN.md](NETHERNET-PLAN.md).
 3. **UDP Session Hardening & Buffers (Applies to Both Modes):**
    * **Bounded Global & Per-IP Session Caps:** Cap the global session table to `max_udp_sessions` (default `4096`) and cap concurrent sessions per source IP to `max_udp_sessions_per_ip` (default `4`).
    * **Connected Backend Sockets:** Call `backend_socket.connect(target)` on every ephemeral backend UDP socket so the kernel discards stray UDP packets from non-backend IPs.
@@ -166,6 +167,13 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 | Rate-Limiter Map Cap | `65,536` | Evict oldest/expired entries (prevents OOM) |
 | UDP Session Caps (Global / Per-IP) | `4096` / `4` | Silently drop new sessions (no ban) |
 | UDP Session Idle Timeout | `30 s` | Close ephemeral backend UDP socket |
+| Signaling: TLS Handshake | Always | Close with `FIN` (never a ban) |
+| Signaling: Other Request or Protocol | 1st offense | Silent drop + **30m** ban |
+| Signaling: Head Over `8192 B` | 1st offense | Silent drop + **15m** ban |
+| Signaling: Partial Head at Timeout | `3000 ms` | Silent drop + **5m** ban |
+| Signaling: Nothing Sent at Timeout, or Early Close | `3000 ms` | Close (no ban) |
+| Signaling Rate (Per-IP) | `20 / 10s` (burst `30`) | Close (no ban) |
+| Signaling Connections (Per Listener / Per-IP) | `1024` / `8` | Close (no ban) |
 
 * **Clean Shutdown:** Trap `SIGINT` and `SIGTERM`, stop accepting connections, remove the admin Unix socket, and delete the proxy's dedicated `nftables` table (`inet mc_stealth_proxy`) so no orphaned kernel rules remain. Both signals must also work during startup, including while a feed download or DNS lookup is stalled.
 * **Observability:** Structured JSON logs (`tracing`) + optional local Prometheus `/metrics` endpoint (active TCP/UDP sessions, drops by reason, active bans, external feed range count).
@@ -180,7 +188,7 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 * On `SIGHUP`, parse and validate the entire new `config.toml`, reload `.mmdb` databases, and trigger an external feed refresh **before** swapping live state:
   * If valid: atomically swap `routes`, `default_backend`, `allowlist_cidrs`, `strict_hostname`, `drop_legacy_ping`, `dry_run`, `[limits]`, `[geoip]`, and `[external_blocklists]` without dropping existing player connections.
   * If invalid: log the validation error and keep the previous known-good config running without crashing.
-* Changes to `listen_addr`, `udp_routes` bind addresses, or `admin_socket` require a full restart (log a warning if changed during reload).
+* Changes to `listen_addr`, `signaling_routes` or `udp_routes` bind addresses, or `admin_socket` require a full restart (log a warning if changed during reload).
 
 ### Local Unix-Socket Admin CLI (NDJSON Protocol)
 
@@ -205,7 +213,7 @@ Do **not** embed WireGuard inside the Rust binary. Use Linux 6.x's native kernel
 * **Topology:**
   * Proxy host runs `wg0` (e.g., `10.10.0.1/24`, UDP listen port `51820`).
   * Each backend Minecraft host joins as a WireGuard peer (e.g., `10.10.0.2/32`, `10.10.0.3/32`).
-* **MTU Requirement:** Set `MTU = 1420` on both proxy and backend WireGuard interfaces to prevent fragmentation of large Minecraft chunk packets. For **Geyser/Bedrock** backends using PPv2 over WireGuard, set Geyser's `mtu: 1360` (or lower) in `config.yml` to leave headroom for the 28-byte PPv2 header inside the `1420`-byte tunnel.
+* **MTU Requirement:** Set `MTU = 1420` on both proxy and backend WireGuard interfaces to prevent fragmentation of large Minecraft chunk packets. NetherNet datagrams fit with the 28-byte PPv2 header (at most 1,249 bytes measured), so Geyser needs no MTU change. Its `mtu` option affects only RakNet. For a RakNet route with PPv2, set it to `1360` or lower.
 * **Proxy Integration:** Point `routes.<host>.target` and `udp_routes[].target` directly at the backend's WireGuard IP (e.g., `"10.10.0.2:25566"`, `"10.10.0.2:19132"`, `"10.10.0.2:24454"`). The kernel encrypts backend traffic transparently while PPv2 preserves the player's real public IP.
 * **Allowlist Note:** Include the WireGuard subnet (`10.10.0.0/24`) in `allowlist_cidrs` so backend traffic can never be accidentally banned.
 
@@ -254,13 +262,13 @@ pub trait Blocklist: Send + Sync {
     * `allowlist_v4 { type ipv4_addr; flags interval; }`
     * `external_block_v4 { type ipv4_addr; flags interval; }`
     * `banned_v4 { type ipv4_addr; flags timeout; }`
-  * `input` chain (strict order, covering TCP `<listen_port>` and any configured UDP ports `<udp_ports>`):
+  * `input` chain (strict order, covering TCP `<listen_port>`, every signaling port, and any configured UDP ports `<udp_ports>`):
     1. `ip saddr @allowlist_v4 tcp dport <listen_port> accept` (and `udp dport { <udp_ports> } accept` if UDP routes configured)
     2. `ip saddr @external_block_v4 tcp dport <listen_port> drop` (and `udp dport { <udp_ports> } drop`)
     3. `ip saddr @banned_v4 tcp dport <listen_port> drop` (and `udp dport { <udp_ports> } drop`)
     4. `tcp dport <listen_port> ct state new meter syn_flood_v4 { ip saddr limit rate over <syn_rate> burst <syn_burst> packets } drop`
     5. `udp dport { <udp_ports> } meter udp_flood_v4 { ip saddr limit rate over <udp_rate> burst <udp_burst> packets } drop` (when UDP routes configured)
-  * `output` chain: `ip daddr @banned_v4 tcp sport <listen_port> tcp flags & (fin | rst) != 0 drop`
+  * `output` chain, for `<listen_port>` and every signaling port: `ip daddr @banned_v4 tcp sport <listen_port> tcp flags & (fin | rst) != 0 drop`
 * **`MemoryBlocklist` (Tests / Dry-Run):** Bounded in-memory sets/maps for unit/integration testing without `CAP_NET_ADMIN`.
 
 ---
@@ -297,8 +305,8 @@ asns = [14061, 16509]     # Example datacenter ASNs
 [limits]
 syn_per_3s = 10
 syn_burst = 15
-udp_packets_per_sec = 200
-udp_burst = 300
+udp_packets_per_sec = 1000 # Default 200. NetherNet needs more
+udp_burst = 2000           # Default 300
 handshake_timeout_ms = 2500
 post_handshake_timeout_ms = 2000
 backend_connect_timeout_ms = 2000
@@ -308,7 +316,7 @@ global_conn_per_sec = 150
 max_concurrent_handshakes_per_ip = 4
 max_ratelimit_entries = 65536
 max_udp_sessions = 4096
-max_udp_sessions_per_ip = 4
+max_udp_sessions_per_ip = 16 # Default 4
 udp_session_timeout_secs = 30
 status_per_10s = 5
 status_burst = 8
@@ -316,6 +324,11 @@ login_per_60s = 3
 login_burst = 5
 username_login_per_60s = 5
 username_login_burst = 8
+signaling_timeout_ms = 3000
+signaling_per_10s = 20
+signaling_burst = 30
+max_signaling_connections = 1024
+max_signaling_per_ip = 8
 
 # proxy_protocol must match the backend. A mismatch breaks every join.
 #   true:  Paper with proxies.proxy-protocol: true, or Velocity with haproxy-protocol = true
@@ -339,19 +352,21 @@ target = "10.10.0.3:25567"
 proxy_protocol = false
 # allowed_protocol_range = [763, 770]
 
-# Optional UDP routes for Geyser/Bedrock and Voice Chat mods
-
-# RakNet only. NetherNet is not supported, so this route serves only Bedrock
-# clients that still use RakNet, and current Geyser needs bedrock.transport: both.
-# For proxy_protocol = true, list this proxy's IP (10.10.0.1 over WireGuard) in
-# Geyser's advanced.bedrock.haproxy-protocol-whitelisted-ips. See README.md.
-[[udp_routes]]
-name = "bedrock-geyser"
+# Bedrock through Geyser over NetherNet: TCP signaling and UDP media. See README.md.
+[[signaling_routes]]
+name = "bedrock-signaling"
 listen_addr = "0.0.0.0:19132"
 target = "10.10.0.2:19132"
 proxy_protocol = true
+
+[[udp_routes]]
+name = "bedrock-nethernet"
+listen_addr = "0.0.0.0:19132"
+target = "10.10.0.2:19132"
+proxy_protocol = true
+proxy_protocol_per_packet = true
 require_active_tcp = false
-validate_raknet_magic = true
+validate_stun = true
 
 [[udp_routes]]
 name = "simple-voice-chat"
@@ -370,7 +385,9 @@ src/
 ├── admin.rs           # Local Unix-socket NDJSON server & CLI client (status/ban/unban/reload)
 ├── bans.rs            # Bounded automatic ban batches and commit acknowledgements
 ├── proxy.rs           # TCP listener (EMFILE backoff), TCP_NODELAY/keepalive, refcounted active_tcp_ips
-├── udp_proxy.rs       # Bounded UDP forwarder (RakNet validation, TCP-gated voice chat, PPv2 Geyser)
+├── signaling.rs       # NetherNet HTTP signaling relay (TLS probe refusal, first request check)
+├── stun.rs            # First-packet STUN check for NetherNet media
+├── udp_proxy.rs       # Bounded UDP forwarder (STUN or RakNet validation, TCP-gated voice chat, PPv2 Geyser)
 ├── feeds.rs           # Bounded external IP/CIDR feed fetcher, parser, range aggregator & refresher
 ├── geoip.rs           # MaxMind GeoLite2 Country & ASN lookup + policy evaluator
 ├── mc_protocol.rs     # Bounded VarInt, Handshake, Login Start parser + modded hostname normalizer
@@ -503,7 +520,7 @@ net.ipv4.tcp_congestion_control = bbr
 # net.ipv4.ip_forward = 1
 ```
 
-Apply with `sudo sysctl --system`. Ensure the host/cloud firewall permits `25565/tcp` (Java Minecraft), `51820/udp` (WireGuard), and any enabled UDP route ports (`19132/udp` for Geyser/Bedrock, `24454/udp` for Voice Chat), while keeping `9090/tcp` (Prometheus) bound to `127.0.0.1`.
+Apply with `sudo sysctl --system`. Ensure the host/cloud firewall permits `25565/tcp` (Java Minecraft), `51820/udp` (WireGuard), `19132/tcp` and `19132/udp` for Geyser/Bedrock, and any other enabled UDP route ports (`24454/udp` for Voice Chat), while keeping `9090/tcp` (Prometheus) bound to `127.0.0.1`.
 
 ---
 

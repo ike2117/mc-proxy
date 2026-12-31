@@ -1,8 +1,30 @@
 # NETHERNET-PLAN.md — NetherNet Support Design for `mc-proxy`
 
-> **Status:** Design & Planning Only (no implementation changes made).
+> **Status:** Phase 1 is implemented for `builtin` signaling without a TLS certificate. Phases 2 to 4 are not started. Where the text below differs from [Phase 1 Results](#phase-1-results), the results apply.
 > **Target Repository:** `mc-proxy` (Rust/`tokio` IPv4 stealth L4/L7 reverse proxy, branch `t3/review-handoff`).
 > **Engineering Constraints:** Preserve [docs/HANDOFF.md](HANDOFF.md) Power of 10 rules (no `unsafe`, no recursion, fixed stack buffers on the hot path, bounded maps, ≤60-line functions, zero-warning `clippy`, static `musl` distroless `FROM scratch` image with no OpenSSL).
+
+---
+
+## Phase 1 Results
+
+Checked on 2026-12-31 against Geyser 2.13.0 build 1360 (`2dd8024`), CloudburstMC/Network `025864f` and libjuice `f4e2774`. The live test ran Paper 26.4.1 with Geyser behind mc-proxy and WireGuard, with node-nethernet and a client built on Geyser's own transport library. No retail client was available.
+
+**Confirmed:** the PPv2 framing on both planes, raw UDP replies, one relay port per client, the HTTPS probe with fallback to HTTP on the same port, and an SDP answer that names only the proxy (`typ srflx raddr 0.0.0.0 rport 0`). The largest UDP payload on the tunnel was 1,249 bytes including PPv2, with no fragments.
+
+**Corrected:**
+
+| Plan | Finding |
+| --- | --- |
+| Raise the NetherNet session timeout to 90–120 s | Wrong. libjuice sends a consent check every 4–6 s and drops a silent client after 30 s, so a live session is never idle for 30 s. When a client's relay port changes, libjuice moves the route at the next authenticated check. Play resumed after a proxy restart. A longer timeout only keeps dead sessions in the per-IP cap. There is no `session_timeout_secs`. |
+| Existing UDP limits fit | Wrong. One player peaked at 254 upstream packets per second. Three players on one IP lost 922 of 4,962 packets at the default 200/s, and none at 1000/s. |
+| Per-IP session cap not mentioned | Every join uses a new client port. With the default cap of 4, the fifth join within 30 s failed. The sample config uses 16. |
+| Geyser protects its own signaling port | Partly. Geyser exempts listed proxies from its limit of 8 connections per address, so mc-proxy has to enforce one (`max_signaling_per_ip`). |
+| Pass TLS through to Geyser in Phase 1 | Without a certificate this only relays a refusal. mc-proxy ends the handshake itself with `FIN`, as Geyser does, and opens no backend connection. HTTPS in Geyser would need passthrough to be added. |
+| Only an `SSLException` triggers the HTTP fallback | Geyser's client library also fell back after a TCP reset. Retail behavior is unknown. |
+| `203.0.113.10` as the example address | Geyser refuses to start signaling with documentation addresses. |
+| `mtu: 1360` in the NetherNet config | The option affects only RakNet. |
+| `node-nethernet` can verify the server identity | Not with Geyser. It expects `cpk` as a JSON Web Key, and Geyser sends base64 DER. The test used a patched copy. |
 
 ---
 
@@ -143,7 +165,7 @@ Verified directly in [`opencollab-incubator/libjuice/src/mux_proxy.c`](https://g
   * *Why:* UDP is unreliable. If packet #1 (carrying the only PPv2 header under `per_packet = false`) is dropped in transit — or if Geyser restarts or expires the flow (`CLAIM_TIMEOUT = 30s`, `FLOW_TIMEOUT = 120s`) while `mc-proxy` keeps the session open — `libjuice` drops **all** subsequent headerless datagrams on that relay port (`if (!flow) return is_stun_response(...) ? 0 : -1;`) until `mc-proxy` times out the session.
   * *MTU impact:* Over WireGuard (`MTU = 1420`), 20B IPv4 + 8B UDP + 28B PPv2 leaves `1364` bytes of WebRTC payload per packet. Because `libdatachannel` targets a conservative DTLS/SCTP MTU (~1280B IPv6 minimum, <1240B UDP payload), 28B per-packet PPv2 causes zero fragmentation on WireGuard while eliminating the first-packet loss failure mode.
   * *Outbound replies:* `libjuice/src/conn_mux.c` routes replies via `mux_proxy_route()` as **raw UDP without PPv2** back to `mc-proxy`'s ephemeral relay socket — matching `src/udp_proxy.rs::Session::reply()` with zero changes.
-  * *Session timeout:* Set NetherNet UDP idle timeout to **90–120 seconds** (matching `libjuice`'s `FLOW_TIMEOUT = 120s`), avoiding premature ephemeral-port teardown/re-allocation while a live `libjuice` agent still holds the old relay port.
+  * *Session timeout:* Keep the default of **30 seconds**. ICE consent checks keep live sessions active (see [Phase 1 Results](#phase-1-results)).
 
 #### ICE Candidate Advertisement, Rewriting & NAT
 * **Geyser configuration (no SDP rewriting needed in `mc-proxy`):**
@@ -156,7 +178,7 @@ Verified directly in [`opencollab-incubator/libjuice/src/mux_proxy.c`](https://g
     signaling:
       mode: builtin          # or nxs / hybrid
       advertise-addresses:
-        - "203.0.113.10:19132" # mc-proxy public IP:UDP-port (use IP literal to avoid startup DNS failure)
+        - "<PROXY_PUBLIC_IP>:19132" # mc-proxy public IP:UDP-port (use IP literal to avoid startup DNS failure)
   advanced:
     bedrock:
       haproxy-protocol-whitelisted-ips:
@@ -198,6 +220,8 @@ Verified directly in [`opencollab-incubator/libjuice/src/mux_proxy.c`](https://g
 
 ### 3.1 Proposed `config.toml` Schema Changes (`src/config.rs`)
 
+Phase 1 added only `name`, `listen_addr`, `target` and `proxy_protocol` to `[[signaling_routes]]`, and only `validate_stun` to `[[udp_routes]]`. See [config/config.toml](../config/config.toml) for the current options.
+
 Keep `[[signaling_routes]]` (TCP) and `[[udp_routes]]` (UDP) as separate composable sections (linked optionally by route name) so `builtin`, `nxs`, `hybrid`, `transport: both` (RakNet + NetherNet), and Java voice chat all express cleanly without redundancy:
 
 ```toml
@@ -228,7 +252,6 @@ validate_stun = true            # New: RFC 5389/8489 Binding Request + USERNAME 
 validate_nxs_prefix = false     # Optional: require "NXS1" in STUN USERNAME for nxs-only routes
 validate_dtls_mux = true        # Phase 2: RFC 7983 demux on established sessions
 require_signaling = "bedrock-signaling" # Phase 2: optional signaling IP / ufrag gate
-session_timeout_secs = 120      # Optional per-route override (aligns with libjuice FLOW_TIMEOUT)
 ```
 
 New `[limits]` fields (with safe defaults & Power-of-10 fixed caps in `Limits::validate()`):
@@ -303,7 +326,7 @@ A complete audit of `src/` shows that **almost nothing in `mc-proxy` is RakNet-s
 
 | Phase | Scope | Key Deliverables | Est. Size |
 | --- | --- | --- | --- |
-| **Phase 1: MVP NetherNet for Geyser (`builtin` + `nxs` media)** | Unblock Bedrock 26.60+ through `mc-proxy` with real player IPs and kernel stealth protection. | • `[[signaling_routes]]` (TCP passthrough + PPv2 `0x11` + GeoIP/ASN + rate limits + TLS probe non-banning)<br>• `src/stun.rs` (STUN Binding Request validator) + `validate_stun` & per-route `session_timeout_secs` in `src/udp_proxy.rs`<br>• Multi-TCP-port rules in `src/blocklist/nftables.rs` (input + output FIN/RST drop)<br>• Unit/integration tests + `tests/nftables.sh` update | **Small**<br>(~1–2 days, ~300–400 LOC, **0 new crates**) |
+| **Phase 1: MVP NetherNet for Geyser (`builtin` + `nxs` media)** | Unblock Bedrock 26.60+ through `mc-proxy` with real player IPs and kernel stealth protection. | • `[[signaling_routes]]` (TCP passthrough + PPv2 `0x11` + GeoIP/ASN + rate limits + TLS probe non-banning)<br>• `src/stun.rs` (STUN Binding Request validator) + `validate_stun` in `src/udp_proxy.rs`<br>• Multi-TCP-port rules in `src/blocklist/nftables.rs` (input + output FIN/RST drop)<br>• Unit/integration tests + `tests/nftables.sh` update | **Small**<br>(~1–2 days, ~300–400 LOC, **0 new crates**) |
 | **Phase 2: Signaling L7 Hardening & UDP Anti-Spoofing** | Match Java L7 stealth rigor on signaling & stop spoofed STUN floods before socket allocation. | • Bounded HTTP/1.1 validator (`GET /v1/join`, `POST /v1/join/<id>`, `Host` check, <=8 KiB, slowloris/scanner bans)<br>• Zero-dep TLS ClientHello SNI parser for `strict_hostname` under TLS passthrough<br>• `SignalingGrants` IP gate (`require_signaling`) + plaintext SDP `a=ice-ufrag` correlation<br>• Optional RFC 7983 DTLS/STUN ongoing filter + `NXS1` prefix validation | **Medium**<br>(~2–3 days, ~450–600 LOC, 0–1 tiny crate e.g. `httparse 1.10`) |
 | **Phase 3: Optional Edge TLS Termination** | Allow `mc-proxy` to terminate HTTPS signaling for central certs & HTTPS-visible L7/ufrag checks. | • Optional `tls_cert_path` / `tls_key_path` via `tokio-rustls 0.26` (static `musl` clean, cert reload on `SIGHUP`)<br>• Inject `X-Forwarded-Proto: https` (or PPv2 + plaintext HTTP over WireGuard) to Geyser | **Medium**<br>(~2–3 days, ~300–400 LOC, adds `tokio-rustls`) |
 | **Phase 4: Native BDS Support *(Deferred)*** | Only if non-Geyser native BDS support is later requested. | • Evaluate UDP port-range forwarding + L7 SDP `a=candidate` IP rewriting (safe since `a=identity` signs only `a=fingerprint`) vs. separate WebRTC sidecar. | **Large**<br>(1–2+ weeks; out of initial scope) |
@@ -329,11 +352,10 @@ A complete audit of `src/` shows that **almost nothing in `mc-proxy` is RakNet-s
 | --- | --- | --- |
 | **Banning retail HTTPS-first probe** on plaintext signaling route | Every legitimate Bedrock 26.60+ player gets IP-banned on first join. | Always forward TLS ClientHello in `passthrough` mode, or close **without banning** when `allow_tls_probe = true` in `http` mode. |
 | **First-packet UDP loss** with `proxy_protocol_per_packet = false` | `libjuice` drops all subsequent packets on that relay port until `mc-proxy` times out the session. | Default NetherNet UDP routes to `proxy_protocol_per_packet = true`. |
-| **Idle timeout mismatch** (`30s` in `mc-proxy` vs `120s` in `libjuice`) | Ephemeral port churn causes `libjuice` to reject port reuse while old agent is alive. | Add per-route `session_timeout_secs` defaulting to `120` for NetherNet routes. |
 | **Signaling-gated UDP breaks `nxs` / `hybrid` or roaming IPs** | Legitimate players dropped at UDP gate. | Make `require_signaling` opt-in (off for `nxs`/`hybrid`); prefer `ufrag` correlation in Phase 2 when HTTP is visible (works even across client IP changes). |
 | **`strict_hostname = true` vs. raw-IP Bedrock joins** | Raw IP joins have no TLS SNI (RFC 6066 §3) and send `Host: <ip>:19132`, causing false bans. | Default `strict_hostname = false` on signaling routes unless operator explicitly requires domain-only joins. |
-| **WireGuard MTU (`1420`) + per-packet PPv2 (`28B`)** | Potential fragmentation if a client sends oversized DTLS/SCTP datagrams. | `libdatachannel` DTLS MTU (~1280B) fits within `1364B` headroom; verify under chunk-load E2E test and keep `advanced.bedrock.mtu: 1360` if `transport: both` runs RakNet too. |
-| **Geyser startup DNS failure** on `advertise-addresses` | Geyser refuses to start signaling if a hostname in `advertise-addresses` fails lookup. | Recommend static public IPv4 literal (`"203.0.113.10:19132"`) in `advertise-addresses`. |
+| **WireGuard MTU (`1420`) + per-packet PPv2 (`28B`)** | Potential fragmentation if a client sends oversized DTLS/SCTP datagrams. | `libdatachannel` DTLS MTU (~1280B) fits within `1364B` headroom; verify under chunk-load E2E test and set `advanced.bedrock.mtu: 1360` only if `transport: both` runs RakNet too. |
+| **Geyser startup DNS failure** on `advertise-addresses` | Geyser refuses to start signaling if a hostname in `advertise-addresses` fails lookup. | Recommend static public IPv4 literal in `advertise-addresses`. |
 
 ### 5.4 Open Questions & Decisions Needed from the User
 

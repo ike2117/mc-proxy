@@ -29,6 +29,8 @@ pub struct Config {
     #[serde(default)]
     pub udp_routes: Vec<Udp>,
     #[serde(default)]
+    pub signaling_routes: Vec<Signaling>,
+    #[serde(default)]
     pub limits: Limits,
     #[serde(default)]
     pub geoip: Policy,
@@ -62,6 +64,18 @@ pub struct Udp {
     pub require_active_tcp: bool,
     #[serde(default)]
     pub validate_raknet_magic: bool,
+    #[serde(default)]
+    pub validate_stun: bool,
+}
+/// NetherNet HTTP signaling over TCP.
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Signaling {
+    pub name: String,
+    pub listen_addr: SocketAddrV4,
+    pub target: SocketAddrV4,
+    #[serde(default)]
+    pub proxy_protocol: bool,
 }
 impl Config {
     pub fn read(path: &Path) -> Result<Self> {
@@ -99,24 +113,50 @@ impl Config {
                 "invalid backend"
             );
         }
-        for (i, u) in c.udp_routes.iter().enumerate() {
+        c.validate_signaling()?;
+        c.validate_udp()?;
+        Ok(c)
+    }
+    /// Every TCP address that players connect to.
+    pub fn tcp_listeners(&self) -> impl Iterator<Item = SocketAddrV4> + '_ {
+        std::iter::once(self.listen_addr).chain(self.signaling_routes.iter().map(|r| r.listen_addr))
+    }
+    fn validate_signaling(&self) -> Result<()> {
+        ensure!(self.signaling_routes.len() <= 64, "too many entries");
+        for (i, r) in self.signaling_routes.iter().enumerate() {
+            ensure!(
+                r.target.port() != 0 && r.listen_addr.port() != 0,
+                "invalid signaling route"
+            );
+            // The first i + 1 listeners are the Java port and the routes before this one.
+            ensure!(
+                self.metrics_addr != Some(r.listen_addr)
+                    && !self.tcp_listeners().take(i + 1).any(|a| a == r.listen_addr),
+                "duplicate TCP bind"
+            );
+        }
+        Ok(())
+    }
+    fn validate_udp(&self) -> Result<()> {
+        for (i, u) in self.udp_routes.iter().enumerate() {
             ensure!(
                 u.target.port() != 0
                     && u.listen_addr.port() != 0
-                    && (!u.proxy_protocol_per_packet || u.proxy_protocol),
+                    && (!u.proxy_protocol_per_packet || u.proxy_protocol)
+                    && !(u.validate_raknet_magic && u.validate_stun),
                 "invalid UDP route"
             );
             ensure!(
-                !c.udp_routes[..i]
+                !self.udp_routes[..i]
                     .iter()
                     .any(|v| v.listen_addr == u.listen_addr),
                 "duplicate UDP bind"
             );
         }
-        Ok(c)
+        Ok(())
     }
     pub fn same_listeners(&self, b: &Self) -> bool {
-        self.listen_addr == b.listen_addr
+        self.tcp_listeners().eq(b.tcp_listeners())
             && self.admin_socket == b.admin_socket
             && self.metrics_addr == b.metrics_addr
             && self
@@ -150,6 +190,11 @@ pub struct Limits {
     pub login_burst: usize,
     pub username_login_per_60s: usize,
     pub username_login_burst: usize,
+    pub signaling_timeout_ms: usize,
+    pub signaling_per_10s: usize,
+    pub signaling_burst: usize,
+    pub max_signaling_connections: usize,
+    pub max_signaling_per_ip: usize,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -175,6 +220,11 @@ impl Default for Limits {
             login_burst: 5,
             username_login_per_60s: 5,
             username_login_burst: 8,
+            signaling_timeout_ms: 3000,
+            signaling_per_10s: 20,
+            signaling_burst: 30,
+            max_signaling_connections: 1024,
+            max_signaling_per_ip: 8,
         }
     }
 }
@@ -203,6 +253,11 @@ impl Limits {
                 self.login_burst,
                 self.username_login_per_60s,
                 self.username_login_burst,
+                self.signaling_timeout_ms,
+                self.signaling_per_10s,
+                self.signaling_burst,
+                self.max_signaling_connections,
+                self.max_signaling_per_ip,
             ]
             .into_iter()
             .all(|v| (1..=86400000).contains(&v)),
@@ -212,7 +267,8 @@ impl Limits {
             self.max_handshake_bytes <= 512
                 && self.max_login_start_bytes <= 256
                 && self.max_ratelimit_entries <= 65536
-                && self.max_udp_sessions <= 65536,
+                && self.max_udp_sessions <= 65536
+                && self.max_signaling_connections <= 65536,
             "limit exceeds fixed capacity"
         );
         Ok(())

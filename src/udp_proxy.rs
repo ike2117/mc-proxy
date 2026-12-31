@@ -13,7 +13,7 @@ use tokio::io::Interest;
 
 use crate::{
     config::{Limits, Udp},
-    ppv2, App,
+    ppv2, stun, App,
 };
 use anyhow::{ensure, Result};
 use parking_lot::Mutex;
@@ -186,6 +186,10 @@ impl Listener {
         }
         if r.validate_raknet_magic && !valid_magic(data) {
             self.app.metrics.drop_one("raknet");
+            return Ok(());
+        }
+        if r.validate_stun && !stun::valid_binding_request(data) {
+            self.app.metrics.drop_one("stun");
             return Ok(());
         }
         let Some(permit) = Quota::reserve(&self.app, ip, &state.config.limits) else {

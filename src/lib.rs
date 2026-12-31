@@ -14,6 +14,8 @@ pub mod metrics;
 pub mod ppv2;
 pub mod proxy;
 pub mod ratelimit;
+mod signaling;
+pub mod stun;
 pub mod udp_proxy;
 
 use anyhow::{ensure, Result};
@@ -105,6 +107,7 @@ pub struct App {
     reloaded: tokio::sync::watch::Sender<()>,
     pub active: Counts,
     handshakes: Counts,
+    signaling: Counts,
     rates: parking_lot::Mutex<Rates>,
     udp: udp_proxy::Quota,
     metrics: metrics::Metrics,
@@ -139,6 +142,7 @@ impl App {
             reloaded: tokio::sync::watch::channel(()).0,
             active: Counts::default(),
             handshakes: Counts::default(),
+            signaling: Counts::default(),
             rates,
             udp: Default::default(),
             metrics: Default::default(),
@@ -343,7 +347,7 @@ impl App {
         let startup = self.reload_lock.lock().await;
         let s = self.state.load_full();
         let c = &s.config;
-        let tcp = TcpListener::bind(c.listen_addr).await?;
+        let tcp = bind_tcp(c).await?;
         let mut udp = Vec::new();
         for route in &c.udp_routes {
             udp.push(udp_proxy::bind(route.listen_addr)?)
@@ -366,7 +370,9 @@ impl App {
         drop(startup);
         let mut jobs = JoinSet::new();
         jobs.spawn(bans::Bans::run(self.clone()));
-        jobs.spawn(proxy::listen(self.clone(), tcp));
+        for (i, socket) in tcp.into_iter().enumerate() {
+            jobs.spawn(proxy::listen(self.clone(), socket, i.checked_sub(1)));
+        }
         jobs.spawn(admin::listen(self.clone(), admin));
         for (i, socket) in udp.into_iter().enumerate() {
             jobs.spawn(udp_proxy::listen(self.clone(), socket, i));
@@ -393,6 +399,15 @@ impl App {
         self.cleanup().await?;
         result
     }
+}
+
+// Java first, then the signaling routes in order.
+async fn bind_tcp(c: &Config) -> Result<Vec<TcpListener>> {
+    let mut listeners = Vec::new();
+    for addr in c.tcp_listeners() {
+        listeners.push(TcpListener::bind(addr).await?)
+    }
+    Ok(listeners)
 }
 
 #[cfg(test)]
