@@ -92,7 +92,8 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 2. **Direct Bedrock Mode (`require_active_tcp = false`, e.g., Geyser/Floodgate on `19132/udp`):**
    * Check GeoIP/ASN policy (unless allowlisted); if blocked, silently drop the datagram (do **not** auto-ban on raw UDP).
    * **RakNet First-Packet Validation (`validate_raknet_magic = true`):** Before allocating an ephemeral backend UDP socket for a *new* session, verify the first datagram is at least `17` bytes and contains the 16-byte RakNet offline magic sequence (`00 ff ff 00 fe fe fe fe fd fd fd fd 12 34 56 78`) at the expected offset (bytes `1..17` for Open Connection Request 1 `0x05`, or bytes `9..25` for Unconnected Ping `0x01`/`0x02`). Silently drop anything else without allocating a socket or spawning a task—preventing spoofed UDP floods from exhausting file descriptors.
-   * **PPv2 over UDP (`proxy_protocol = true`):** When forwarding to Geyser with `use-haproxy-protocol: true`, prepend the 28-byte IPv4 PPv2 header with protocol byte `0x12` (`AF_INET` + `DGRAM`) to the first datagram of a new session (or every datagram if `proxy_protocol_per_packet = true`; default `false` for Geyser's session-initial PPv2).
+   * **PPv2 over UDP (`proxy_protocol = true`):** When forwarding to Geyser with this proxy's IP listed in `advanced.bedrock.haproxy-protocol-whitelisted-ips` (`10.10.0.1` over WireGuard; current Geyser has no Bedrock `use-haproxy-protocol` flag), prepend the 28-byte IPv4 PPv2 header with protocol byte `0x12` (`AF_INET` + `DGRAM`) to the first datagram of a new session (or every datagram if `proxy_protocol_per_packet = true`; default `false` for Geyser's session-initial PPv2).
+   * **RakNet only:** This mode does not support NetherNet, the only transport current Geyser enables by default. Current Geyser accepts RakNet only with `bedrock.transport: both`, and only from Bedrock clients that still use RakNet. See the README for the limitation and the Geyser settings.
 3. **UDP Session Hardening & Buffers (Applies to Both Modes):**
    * **Bounded Global & Per-IP Session Caps:** Cap the global session table to `max_udp_sessions` (default `4096`) and cap concurrent sessions per source IP to `max_udp_sessions_per_ip` (default `4`).
    * **Connected Backend Sockets:** Call `backend_socket.connect(target)` on every ephemeral backend UDP socket so the kernel discards stray UDP packets from non-backend IPs.
@@ -212,7 +213,7 @@ Do **not** embed WireGuard inside the Rust binary. Use Linux 6.x's native kernel
 
 ## 11. HAProxy PROXY Protocol v2 (IPv4 TCP & UDP)
 
-Implement PPv2 natively (fixed 28-byte buffer for IPv4) when `proxy_protocol == true`:
+Implement PPv2 natively (fixed 28-byte buffer for IPv4) when `proxy_protocol == true`. Vanilla, plain Forge and plain NeoForge do not accept the header, so their routes need `proxy_protocol = false` and they see the proxy's IP for every player.
 
 * Bytes `0..12`: `\x0D\x0A\x0D\x0A\x00\x0D\x0A\x51\x55\x49\x54\x0A`
 * Byte `12`: `0x21` (Version `2`, Command `PROXY`)
@@ -316,22 +317,34 @@ login_burst = 5
 username_login_per_60s = 5
 username_login_burst = 8
 
+# proxy_protocol must match the backend. A mismatch breaks every join.
+#   true:  Paper with proxies.proxy-protocol: true, or Velocity with haproxy-protocol = true
+#   false: vanilla, plain Forge and plain NeoForge, which do not accept the header.
+#          These servers see the proxy's IP for every player.
+# allowed_protocol_range = [min, max] is optional. Clients outside it are banned,
+# so set it only to protocol versions your server accepts.
+
 [default_backend] # Optional; used only if strict_hostname = false
 target = "10.10.0.2:25566"
 proxy_protocol = true
-# allowed_protocol_range = [763, 770] # Optional [min, max]
+# allowed_protocol_range = [763, 770] # Example: Java 1.20 to 1.21.5
 
-[routes."mc.example.com"]
+[routes."mc.example.com"] # Paper or Velocity
 target = "10.10.0.2:25566"
 proxy_protocol = true
-allowed_protocol_range = [763, 770]
+# allowed_protocol_range = [763, 770]
 
-[routes."modded.example.com"]
+[routes."modded.example.com"] # Plain Forge or NeoForge
 target = "10.10.0.3:25567"
-proxy_protocol = true
-allowed_protocol_range = [763, 770]
+proxy_protocol = false
+# allowed_protocol_range = [763, 770]
 
 # Optional UDP routes for Geyser/Bedrock and Voice Chat mods
+
+# RakNet only. NetherNet is not supported, so this route serves only Bedrock
+# clients that still use RakNet, and current Geyser needs bedrock.transport: both.
+# For proxy_protocol = true, list this proxy's IP (10.10.0.1 over WireGuard) in
+# Geyser's advanced.bedrock.haproxy-protocol-whitelisted-ips. See README.md.
 [[udp_routes]]
 name = "bedrock-geyser"
 listen_addr = "0.0.0.0:19132"
@@ -433,7 +446,7 @@ COPY --from=builder /app/target/release/mc-proxy /usr/local/bin/mc-proxy
 
 WORKDIR /etc/mc-proxy
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=35s --start-period=5s --retries=3 \
   CMD ["/usr/local/bin/mc-proxy", "status"]
 
 ENTRYPOINT ["/usr/local/bin/mc-proxy"]

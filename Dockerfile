@@ -68,7 +68,7 @@ COPY --from=builder /mc-proxy /usr/local/bin/mc-proxy
 
 WORKDIR /etc/mc-proxy
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=35s --start-period=5s --retries=3 \
   CMD ["/usr/local/bin/mc-proxy", "status"]
 
 ENTRYPOINT ["/usr/local/bin/mc-proxy"]

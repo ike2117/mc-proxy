@@ -83,6 +83,12 @@ impl Drop for PendingAllow<'_> {
         self.0.lock().clear();
     }
 }
+// Weak, so that a cached count does not keep a replaced feed in memory.
+struct Report {
+    started: tokio::time::Instant,
+    state: std::sync::Weak<RuntimeState>,
+    bans: Result<usize, String>,
+}
 pub struct App {
     path: PathBuf,
     live: Arc<dyn Blocklist>,
@@ -91,7 +97,7 @@ pub struct App {
     pub state: ArcSwap<RuntimeState>,
     changes: Mutex<()>,
     pending_allow: parking_lot::Mutex<Vec<Ipv4Range>>,
-    reporting: Mutex<()>,
+    reporting: Mutex<Option<Report>>,
     reload_lock: Mutex<()>,
     live_owned: AtomicBool,
     bans: bans::Bans,
@@ -125,7 +131,7 @@ impl App {
             state: ArcSwap::from_pointee(state),
             changes: Mutex::new(()),
             pending_allow: Default::default(),
-            reporting: Mutex::new(()),
+            reporting: Mutex::new(None),
             reload_lock: Mutex::new(()),
             live_owned: AtomicBool::new(false),
             bans: Default::default(),
@@ -158,6 +164,13 @@ impl App {
             anyhow::bail!("listener changes require restart")
         }
         let switched = old.config.dry_run != next.config.dry_run;
+        // Listing live bans can take many seconds. When leaving live mode, wait for
+        // it before blocking bans. Dry-run listings are immediate, so when entering
+        // live mode, keep reports available until the firewall is installed.
+        let mut reports = None;
+        if switched && next.config.dry_run {
+            reports = Some(self.reporting.lock().await);
+        }
         let _mode = if switched {
             Some(self.changes.lock().await)
         } else {
@@ -180,12 +193,10 @@ impl App {
         }
         // Wait for readers of the retiring firewall and publish the new mode
         // before allowing another status or metrics query.
-        let _reports = if switched {
-            Some(self.reporting.lock().await)
-        } else {
-            None
-        };
         if switched {
+            if reports.is_none() {
+                reports = Some(self.reporting.lock().await);
+            }
             if next.config.dry_run {
                 self.release_live().await?;
             } else {
@@ -193,6 +204,7 @@ impl App {
             }
         }
         self.state.store(Arc::new(next));
+        drop(reports);
         self.reloaded.send_replace(());
         tracing::info!("configuration reloaded");
         Ok(())
@@ -214,12 +226,32 @@ impl App {
         self.live_owned.store(false, Ordering::Release);
         Ok(())
     }
+    // Callers that arrive during a listing share the next one, so each waits for
+    // at most two.
     async fn report(&self) -> Result<(Arc<RuntimeState>, usize)> {
-        let _guard = self.reporting.lock().await;
+        let arrived = tokio::time::Instant::now();
+        let mut last = self.reporting.lock().await;
         ensure!(!self.stop.is_cancelled(), "proxy stopping");
         let state = self.state.load_full();
-        let count = state.firewall.active_ban_count().await?;
-        Ok((state, count))
+        let shared = last
+            .as_ref()
+            .filter(|r| r.started > arrived && r.state.as_ptr() == Arc::as_ptr(&state))
+            .map(|r| r.bans.clone());
+        let bans = match shared {
+            Some(bans) => bans,
+            None => {
+                let started = tokio::time::Instant::now();
+                let bans = state.firewall.active_ban_count().await;
+                let bans = bans.map_err(|e| e.to_string());
+                *last = Some(Report {
+                    started,
+                    state: Arc::downgrade(&state),
+                    bans: bans.clone(),
+                });
+                bans
+            }
+        };
+        Ok((state, bans.map_err(anyhow::Error::msg)?))
     }
     fn immune(&self, ip: Ipv4Addr) -> bool {
         let pending = self.pending_allow.lock();

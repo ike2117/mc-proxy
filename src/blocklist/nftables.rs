@@ -24,22 +24,24 @@ pub struct NftablesBlocklist {
     // transaction, whose outcome is unknown.
     allow: parking_lot::Mutex<Option<Vec<Ipv4Range>>>,
 }
+// Listing 65,536 bans took 6.6 seconds on an emulated ARM64 host.
+const LIST_LIMIT: Duration = Duration::from_secs(30);
+const EDIT_LIMIT: Duration = Duration::from_secs(6);
+const FLUSH_LIMIT: Duration = Duration::from_secs(60);
+
 async fn run(script: &str) -> Result<Vec<u8>> {
-    let list = script.starts_with("list set ");
-    let seconds = if script.contains("flush set ") {
-        60
-    } else if list {
-        4
+    let limit = if script.contains("flush set ") {
+        FLUSH_LIMIT
     } else {
-        6
+        EDIT_LIMIT
     };
-    timeout(Duration::from_secs(seconds), async {
-        let mut cmd = Command::new("/usr/sbin/nft");
-        cmd.env("LC_ALL", "C");
-        if list {
-            cmd.arg("-j");
-        }
-        let mut child = cmd
+    nft(&[], script, limit).await
+}
+async fn nft(options: &[&str], script: &str, limit: Duration) -> Result<Vec<u8>> {
+    timeout(limit, async {
+        let mut child = Command::new("/usr/sbin/nft")
+            .env("LC_ALL", "C")
+            .args(options)
             .args(["-f", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -63,7 +65,8 @@ async fn run(script: &str) -> Result<Vec<u8>> {
         sent?;
         Ok(output.stdout)
     })
-    .await?
+    .await
+    .with_context(|| format!("nft exceeded {} seconds", limit.as_secs()))?
 }
 fn ranges(script: &mut String, set: &str, values: &[Ipv4Range]) -> Result<()> {
     ensure!(values.len() <= crate::feeds::MAX_ENTRIES);
@@ -300,14 +303,25 @@ impl Blocklist for NftablesBlocklist {
         match commit_bans(cmd).await {
             Err(e) if e.to_string().contains("No such file or directory") => {
                 // Verify the table/set itself still exists before accepting a missing IP.
-                self.active_ban_count().await?;
+                // The caller blocks other bans, so omit the elements (-t).
+                nft(
+                    &["-t"],
+                    &format!("list set {TABLE} banned_v4\n"),
+                    EDIT_LIMIT,
+                )
+                .await?;
                 Ok(())
             }
             other => other,
         }
     }
     async fn active_ban_count(&self) -> Result<usize> {
-        let out = run(&format!("list set {TABLE} banned_v4\n")).await?;
+        let out = nft(
+            &["-j"],
+            &format!("list set {TABLE} banned_v4\n"),
+            LIST_LIMIT,
+        )
+        .await?;
         let v: Listing = serde_json::from_slice(&out)?;
         v.nftables
             .into_iter()

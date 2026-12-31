@@ -154,7 +154,8 @@ pub async fn listen(app: Arc<App>, listener: UnixListener) -> Result<()> {
 pub async fn client(path: &Path, cmd: Request) -> Result<Value> {
     let mut s = UnixStream::connect(path).await?;
     write(&mut s, &cmd).await?;
-    let seconds = if matches!(cmd, Request::Reload) {
+    // Status may wait for a ban listing already in progress and then its own.
+    let seconds = if matches!(cmd, Request::Reload | Request::Status) {
         120
     } else {
         60

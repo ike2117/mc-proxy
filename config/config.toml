@@ -47,22 +47,34 @@ login_burst = 5
 username_login_per_60s = 5
 username_login_burst = 8
 
+# proxy_protocol must match the backend. A mismatch breaks every join.
+#   true:  Paper with proxies.proxy-protocol: true, or Velocity with haproxy-protocol = true
+#   false: vanilla, plain Forge and plain NeoForge, which do not accept the header.
+#          These servers see the proxy's IP for every player.
+# allowed_protocol_range = [min, max] is optional. Clients outside it are banned,
+# so set it only to protocol versions your server accepts.
+
 [default_backend] # Optional; used only if strict_hostname = false
 target = "10.10.0.2:25566"
 proxy_protocol = true
-# allowed_protocol_range = [763, 770] # Optional [min, max]
+# allowed_protocol_range = [763, 770] # Example: Java 1.20 to 1.21.5
 
-[routes."mc.example.com"]
+[routes."mc.example.com"] # Paper or Velocity
 target = "10.10.0.2:25566"
 proxy_protocol = true
-allowed_protocol_range = [763, 770]
+# allowed_protocol_range = [763, 770]
 
-[routes."modded.example.com"]
+[routes."modded.example.com"] # Plain Forge or NeoForge
 target = "10.10.0.3:25567"
-proxy_protocol = true
-allowed_protocol_range = [763, 770]
+proxy_protocol = false
+# allowed_protocol_range = [763, 770]
 
 # Optional UDP routes for Geyser/Bedrock and Voice Chat mods
+
+# RakNet only. NetherNet is not supported, so this route serves only Bedrock
+# clients that still use RakNet, and current Geyser needs bedrock.transport: both.
+# For proxy_protocol = true, list this proxy's IP (10.10.0.1 over WireGuard) in
+# Geyser's advanced.bedrock.haproxy-protocol-whitelisted-ips. See README.md.
 [[udp_routes]]
 name = "bedrock-geyser"
 listen_addr = "0.0.0.0:19132"

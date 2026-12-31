@@ -502,3 +502,105 @@ async fn manual_ban_waits_for_expired_slots() -> Result<()> {
     assert!(error.is::<Full>());
     Ok(())
 }
+
+/// A ban set whose listing finishes only when the test allows it.
+#[derive(Default)]
+struct SlowListing {
+    applied: Notify,
+    listing: Notify,
+    listings: AtomicUsize,
+    release: Notify,
+}
+#[async_trait]
+impl Blocklist for SlowListing {
+    async fn init(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn sync_allowlist_ranges(&self, _: &[Ipv4Range]) -> Result<()> {
+        Ok(())
+    }
+    async fn sync_external_ranges(&self, _: &[Ipv4Range]) -> Result<()> {
+        Ok(())
+    }
+    async fn apply(&self, _: &Config, _: &[Ipv4Range], _: &[Ipv4Range], _: bool) -> Result<()> {
+        self.applied.notify_one();
+        Ok(())
+    }
+    async fn ban_ipv4(&self, _: Ipv4Addr, _: Duration, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn unban_ipv4(&self, _: Ipv4Addr) -> Result<()> {
+        Ok(())
+    }
+    async fn active_ban_count(&self) -> Result<usize> {
+        self.listings.fetch_add(1, Ordering::AcqRel);
+        self.listing.notify_one();
+        self.release.notified().await;
+        Ok(7)
+    }
+    async fn cleanup(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn slow_listing_reaches_every_caller_without_blocking_changes() -> Result<()> {
+    use mc_proxy::admin::{client, Request};
+    let (dir, fw, app) = fixture_with::<SlowListing>(false).await?;
+    let daemon = tokio::spawn(app.clone().serve());
+    timeout(WAIT, fw.applied.notified()).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let metrics_addr = listener.local_addr()?;
+    let server = tokio::spawn(mc_proxy::metrics::listen(app.clone(), listener));
+    let socket = dir.path().join("admin.sock");
+    let path = socket.clone();
+    let first = tokio::spawn(async move { client(&path, Request::Status).await });
+    timeout(WAIT, fw.listing.notified()).await?;
+    let mut scrapes = Vec::new();
+    for _ in 0..3 {
+        let mut c = TcpStream::connect(metrics_addr).await?;
+        c.write_all(b"GET /metrics HTTP/1.0\r\n\r\n").await?;
+        scrapes.push(c);
+    }
+    // Let the scrapes queue behind the listing in progress.
+    sleep(Duration::from_millis(100)).await;
+    for _ in 0..2 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(29)).await;
+        tokio::time::resume();
+        timeout(WAIT, app.ban(Ipv4Addr::LOCALHOST, 60, "manual", true)).await??;
+        timeout(WAIT, app.unban(Ipv4Addr::LOCALHOST)).await??;
+        fw.release.notify_one();
+        if fw.listings.load(Ordering::Acquire) == 1 {
+            timeout(WAIT, fw.listing.notified()).await?;
+        }
+    }
+    assert_eq!(timeout(WAIT, first).await???["data"]["active_bans"], 7);
+    for mut c in scrapes {
+        let mut body = String::new();
+        timeout(WAIT, c.read_to_string(&mut body)).await??;
+        assert!(body.contains("mc_proxy_active_bans 7\n"), "{body}");
+    }
+    // The queued scrapes shared one listing.
+    assert_eq!(fw.listings.load(Ordering::Acquire), 2);
+
+    // Leaving live mode waits for the listing but must not hold up bans.
+    let path = socket.clone();
+    let pending = tokio::spawn(async move { client(&path, Request::Status).await });
+    timeout(WAIT, fw.listing.notified()).await?;
+    let config = dir.path().join("proxy.toml");
+    let text = fs::read_to_string(&config)?;
+    fs::write(&config, text.replace("dry_run=false", "dry_run=true"))?;
+    let shared = app.clone();
+    let reload = tokio::spawn(async move { shared.reload().await });
+    sleep(Duration::from_millis(100)).await;
+    assert!(!reload.is_finished());
+    timeout(WAIT, app.ban(Ipv4Addr::LOCALHOST, 60, "manual", true)).await??;
+    // Nor may the unfinished listing hold up shutdown.
+    reload.abort();
+    app.stop.cancel();
+    timeout(WAIT, daemon).await???;
+    timeout(WAIT, server).await???;
+    assert!(timeout(WAIT, pending).await??.is_err());
+    Ok(())
+}

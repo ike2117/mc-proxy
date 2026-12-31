@@ -15,13 +15,17 @@ impl Metrics {
         *value = value.saturating_add(1);
     }
 }
-async fn handle(app: &App, mut s: TcpStream) -> Result<()> {
+// Bounds each exchange with the client. Listing bans has its own longer limit.
+const IO_LIMIT: Duration = Duration::from_secs(4);
+
+/// Returns whether to send metrics. Answers any other request itself.
+async fn accept(s: &mut TcpStream) -> Result<bool> {
     let mut header = [0; 4096];
     let mut used = 0;
     for _ in 0..header.len() {
         let n = s.read(&mut header[used..]).await?;
         if n == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let start = used.saturating_sub(3);
         used += n;
@@ -32,12 +36,18 @@ async fn handle(app: &App, mut s: TcpStream) -> Result<()> {
             s.write_all(b"HTTP/1.0 431 Request Header Fields Too Large\r\n\r\n")
                 .await?;
             s.shutdown().await?;
-            return Ok(());
+            return Ok(false);
         }
     }
     if !header[..used].starts_with(b"GET /metrics HTTP/") {
         s.write_all(b"HTTP/1.0 404 Not Found\r\n\r\n").await?;
         s.shutdown().await?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+async fn handle(app: &App, mut s: TcpStream) -> Result<()> {
+    if !timeout(IO_LIMIT, accept(&mut s)).await?? {
         return Ok(());
     }
     let (state, bans) = app.report().await?;
@@ -49,8 +59,12 @@ async fn handle(app: &App, mut s: TcpStream) -> Result<()> {
     for (k, v) in app.metrics.0.lock().iter() {
         writeln!(body, "mc_proxy_drops_total{{reason=\"{k}\"}} {v}")?
     }
-    s.write_all(format!("HTTP/1.0 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await?;
-    s.shutdown().await?;
+    let response = format!("HTTP/1.0 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+    timeout(IO_LIMIT, async {
+        s.write_all(response.as_bytes()).await?;
+        s.shutdown().await
+    })
+    .await??;
     Ok(())
 }
 pub async fn listen(app: Arc<App>, listener: TcpListener) -> Result<()> {
@@ -74,9 +88,8 @@ pub async fn listen(app: Arc<App>, listener: TcpListener) -> Result<()> {
                 };
                 let app = app.clone();
                 jobs.spawn(async move {
-                    match timeout(Duration::from_secs(4), handle(&app, s)).await {
-                        Ok(Ok(())) => (),
-                        other => tracing::debug!(?other, "metrics request failed"),
+                    if let Err(e) = handle(&app, s).await {
+                        tracing::debug!(%e, "metrics request failed");
                     }
                 });
             }
