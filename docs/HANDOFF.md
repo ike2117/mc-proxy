@@ -1,0 +1,540 @@
+# HANDOFF.md — Stealth Minecraft L4/L7 Silent-Drop Proxy
+
+## 1. Mission & Target Environment
+
+Build a high-performance, protocol-aware TCP & UDP reverse proxy in **Rust (`tokio`)** for vanilla, modded, and Bedrock (Geyser/Floodgate) Minecraft servers (Fabric, Forge, NeoForge, Paper, Velocity) plus proximity voice chat mods.
+
+* **Binary / Package Name:** `mc-proxy`
+* **Core Behavior:** Filter known-bad IPs/CIDRs at L4, inspect initial Minecraft TCP handshakes, GeoIP/ASN, and pre-encryption packets at L7 to detect scanners, ping floods, slowloris sockets, and login spam, and immediately push offending IPs into a Linux kernel blocklist (`nftables`) so all subsequent packets—and outbound `TCP FIN`/`RST` packets—are **silently dropped** with zero indication that a server exists. For UDP, support both **TCP-gated forwarding** (voice chat mods) and **RakNet-validated, PPv2-capable UDP session forwarding** (Geyser/Bedrock).
+* **Target Platform:** Linux Kernel 6.x LTS, multi-arch (`x86_64` and `aarch64`), IPv4-first (use `std::net::IpAddr`/`SocketAddr` in core interfaces so IPv6 is easy to add later).
+* **Deployment:** Multi-arch static binary running in a **distroless `FROM scratch`** Docker container with `network_mode: host`, `cap_drop: [ALL]`, `cap_add: [NET_ADMIN]`, `read_only: true`, and `no-new-privileges: true`.
+
+---
+
+## 2. Engineering Rules: NASA/JPL Power of 10 (Rust Adaptation)
+
+You MUST follow Gerard J. Holzmann’s *Power of 10* rules, adapted for Rust:
+
+ 1. **Simple Control Flow:** No direct or indirect recursion anywhere. Use flat `match`, `if/else`, and explicit state machines.
+ 2. **Fixed Loop Bounds:** Every parsing/processing loop MUST have a statically provable upper bound (e.g., max 5 bytes for a VarInt, max `512` bytes for a handshake read, max line/entry caps when parsing external blocklist feeds). Accept/event loops must exit cleanly on a `CancellationToken`.
+ 3. **Bounded Memory on the Hot Path:** Use fixed-size stack buffers (e.g., `[u8; 512]` for handshake reads, `[u8; 256]` for `Login Start`, `[u8; 28]` for IPv4 PPv2 headers, `[u8; 2048]` for UDP datagrams). Never perform unbounded heap allocations from untrusted network input or external feed files. All in-memory rate-limiter, `active_tcp_ips`, and UDP session maps MUST have a fixed maximum capacity with periodic TTL/LRU eviction to prevent OOM under distributed attacks.
+ 4. **Short Functions:** Maximum **60 lines of code** per function. Break parsing, normalization, rate-limiting, feed ingestion, and forwarding into small, single-purpose functions.
+ 5. **Assertion Density:** Average at least **2 invariant checks/assertions** per function (`debug_assert!` for internal invariants; explicit bounds/precondition checks returning `Err(...)` for untrusted input—never `panic!` on network data).
+ 6. **Smallest Variable Scope:** Declare variables in the tightest possible block scope. No mutable global state (`static mut` is forbidden); pass shared state explicitly via `Arc`.
+ 7. **Check All Return Values & Inputs:** Never ignore `Result` or `Option` (no `.unwrap()`, `.expect()`, or `panic!()` in production code). Validate all wire lengths before slicing.
+ 8. **Minimal Macros & Conditional Compilation:** Avoid complex/recursive macros. Limit `#[cfg(...)]` strictly to platform/feature boundaries.
+ 9. **Restricted Indirection:** No `unsafe` code, no raw pointer arithmetic, and no deeply nested indirection.
+10. **Zero-Warning Compilation:** Enforce `#![deny(warnings)]`, `#![deny(clippy::all)]`, and `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]` in `src/main.rs` and `src/lib.rs` (avoid `clippy::pedantic` so stylistic doc-comment lints do not block builds). `cargo clippy --all-targets` and `cargo test` MUST pass with zero warnings.
+
+---
+
+## 3. Recommended `Cargo.toml` Dependencies
+
+Use `package.name = "mc-proxy"` and prefer these battle-tested crates (strictly **no OpenSSL**—use `rustls` so Alpine `musl` static builds succeed cleanly):
+
+```toml
+[package]
+name = "mc-proxy"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+arc-swap = "1"
+async-trait = "0.1"
+thiserror = "2"
+ipnet = "2"
+maxminddb = "0.24"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+socket2 = "0.5"
+```
+
+---
+
+## 4. Architecture & Silent-Drop Feedback Loop
+
+### 3-Tier Funnel (TCP)
+
+1. **Tier 1 — Kernel Edge (`nftables`):**
+   * **Allowlist Bypass (`allowlist_v4`):** Always evaluated first so allowlisted IPs/CIDRs can never be dropped by external feeds, dynamic bans, or SYN/UDP throttling.
+   * **External Blocklist (`external_block_v4`):** Silently drops inbound packets matching external IP/CIDR feeds (`flags interval;`) across both TCP and configured UDP ports.
+   * **Dynamic Bans (`banned_v4`):** Silently drops inbound packets from L7-banned IPv4s (`input` hook -> `drop`, never `reject`) across both TCP and configured UDP ports.
+   * **Per-IP SYN & UDP Throttling:** Applies stateless `nftables` meters on TCP `ct state new` (e.g., `10/3s` burst `15` per IPv4) and configured UDP ports (e.g., `200/s` burst `300` per IPv4) to silently drop floods before they reach userspace—without permanently banning (protecting against spoofed-IP floods).
+   * **Egress Suppression:** Suppresses outbound `TCP FIN`/`RST` packets to banned IPv4s (`output` hook -> `drop`).
+2. **Tier 2 — Userspace Gatekeeper (`tokio`):** Accepts surviving TCP connections (gracefully handling `EMFILE`/`ENFILE` accept errors with a `50 ms` backoff rather than exiting), runs GeoIP/ASN policy checks, enforces strict handshake and post-handshake stall timeouts, parses the raw Minecraft Handshake packet (and `Login Start` when `next_state == 2` or `3`), checks protocol version range, hostname rules, and IP/username rate limits, and either bans or routes the connection.
+3. **Tier 3 — Stream Forwarder & PPv2 Injector:** Connects to the resolved backend (locally or over WireGuard) with a strict `backend_connect_timeout_ms` (default `2000 ms`), enables `TCP_NODELAY` (`set_nodelay(true)`) and TCP keepalives on both client and backend sockets, registers the client's IPv4 in the bounded, **reference-counted** `active_tcp_ips: HashMap<Ipv4Addr, u32>` (incrementing on connect, decrementing on disconnect, and removing only when the count hits `0` so players sharing a NAT/CGNAT IP don't disconnect each other's voice chat), writes the binary HAProxy PROXY protocol v2 header (if enabled for that backend), replays **all exact raw buffered bytes** from Tier 2 (Handshake + first post-handshake packet), and pipes both sockets bidirectionally (`tokio::io::copy_bidirectional`).
+
+### Critical Silent-Drop Sequence
+
+When Tier 2 flags an offending IP:
+
+1. **Allowlist Check:** If the IP is in `allowlist_cidrs`, log a warning and close normally—**never ban**.
+2. **Dry-Run Check:** If `dry_run == true`, log the violation and close normally without touching `nftables`.
+3. **Ban First, Close Second:** Insert the IP into Tier 1 `nftables` (`banned_v4`) with its TTL **before** dropping the userspace socket. Because the `output` hook drops outbound `FIN`/`RST` to banned IPs, the client receives zero disconnect signal.
+4. **No Raw SYN or Raw UDP Auto-Bans:** Only ban IPs after they complete a TCP 3-way handshake (never auto-ban from stateless UDP or raw SYN packets).
+
+---
+
+## 5. UDP Proxy Support (Geyser/Bedrock & Voice Chat Mods)
+
+Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supporting two modes per configured `[[udp_routes]]` listener:
+
+1. **TCP-Gated Mode (`require_active_tcp = true`, e.g., Simple Voice Chat / Plasmo Voice on `24454/udp`):**
+   * Before creating a UDP session or forwarding a datagram, check if the source IPv4 has a refcount `> 0` in `active_tcp_ips` (or is in `allowlist_cidrs`).
+   * If not, **silently drop** the datagram immediately without opening a backend socket or banning the IP.
+2. **Direct Bedrock Mode (`require_active_tcp = false`, e.g., Geyser/Floodgate on `19132/udp`):**
+   * Check GeoIP/ASN policy (unless allowlisted); if blocked, silently drop the datagram (do **not** auto-ban on raw UDP).
+   * **RakNet First-Packet Validation (`validate_raknet_magic = true`):** Before allocating an ephemeral backend UDP socket for a *new* session, verify the first datagram is at least `17` bytes and contains the 16-byte RakNet offline magic sequence (`00 ff ff 00 fe fe fe fe fd fd fd fd 12 34 56 78`) at the expected offset (bytes `1..17` for Open Connection Request 1 `0x05`, or bytes `9..25` for Unconnected Ping `0x01`/`0x02`). Silently drop anything else without allocating a socket or spawning a task—preventing spoofed UDP floods from exhausting file descriptors.
+   * **PPv2 over UDP (`proxy_protocol = true`):** When forwarding to Geyser with `use-haproxy-protocol: true`, prepend the 28-byte IPv4 PPv2 header with protocol byte `0x12` (`AF_INET` + `DGRAM`) to the first datagram of a new session (or every datagram if `proxy_protocol_per_packet = true`; default `false` for Geyser's session-initial PPv2).
+3. **UDP Session Hardening & Buffers (Applies to Both Modes):**
+   * **Bounded Global & Per-IP Session Caps:** Cap the global session table to `max_udp_sessions` (default `4096`) and cap concurrent sessions per source IP to `max_udp_sessions_per_ip` (default `4`).
+   * **Connected Backend Sockets:** Call `backend_socket.connect(target)` on every ephemeral backend UDP socket so the kernel discards stray UDP packets from non-backend IPs.
+   * **Idle Reaping:** Enforce a strict `udp_session_timeout_secs` (default `30s`) idle timeout with no traffic in either direction, closing the ephemeral socket and freeing the table slot.
+   * **Large Socket Buffers & Fixed Stack Buffers:** Use `socket2` to request `4 MiB` `SO_RCVBUF` / `SO_SNDBUF` on listening UDP sockets (backed by host `sysctl` `16 MiB` max) and reuse fixed `[u8; 2048]` stack buffers on the hot path (Power of 10 Rule 3).
+
+---
+
+## 6. External Blocklists, GeoIP & ASN Filtering
+
+### External IP/CIDR Blocklist Feeds (L4)
+
+* **Sources:** Support a configurable list of local file paths and/or HTTPS URLs (plain-text lists with one IPv4 or IPv4 CIDR per line; blank lines and `#` comments ignored).
+* **Bounded Ingestion (Power of 10):** Enforce a strict max download/file size (e.g., `10 MiB`) and max entry count (e.g., `250,000` CIDRs) per refresh. Invalid lines are logged and skipped without aborting the feed.
+* **CIDR Deduplication & Aggregation (CRITICAL):** Before syncing to `nftables`, convert all parsed IPv4 addresses/CIDRs into inclusive `(start: u32, end: u32)` ranges, sort by `start`, and run a single linear $O(n)$ pass merging any overlapping or adjacent ranges where `next.start <= current.end.saturating_add(1)`. This prevents `nftables` interval-set overlap errors, shrinks the kernel lookup tree, and reduces batch size—with zero recursion.
+* **Atomic Refresh:** A background task refreshes feeds on `refresh_interval_secs` (default `3600`) and on `SIGHUP` / `mc-proxy reload`, then **atomically replaces** the `external_block_v4` `nftables` interval set with the merged ranges so there is never an unprotected window during updates.
+
+### MaxMind GeoLite2 Country & ASN Filtering (L7 -> L4 Ban)
+
+* **Databases:** Optionally load local MaxMind `GeoLite2-Country.mmdb` and `GeoLite2-ASN.mmdb` files via `maxminddb` (kept updated externally via `geoipupdate`, reloaded on `SIGHUP`).
+* **Policy Modes:**
+  * `country_mode`: `"disabled"` | `"allowlist"` | `"blocklist"` against ISO 3166-1 alpha-2 codes (e.g., `["US", "CA"]`).
+  * `asn_mode`: `"disabled"` | `"allowlist"` | `"blocklist"` against numeric ASNs (e.g., `[14061, 16509]`).
+* **Action on Violation:** On TCP, immediately push the client IP into Tier 1 `banned_v4` with `geoip_ban_ttl_secs` (default `3600`) and silently drop the socket (suppressing `FIN`/`RST`). On UDP, silently drop the datagram without auto-banning.
+* **Precedence Rule:** `allowlist_cidrs` ALWAYS takes precedence over external blocklists, GeoIP, and ASN rules.
+
+---
+
+## 7. Minecraft L7 Inspection & Modded Compatibility
+
+* **Inspection Boundary:** Inspect the initial **Handshake packet** (`packet_id == 0x00`) and the **first post-handshake packet** (pre-encryption). Do not MITM or decrypt post-login traffic.
+* **Legacy Ping (`0xFE`):** If the first byte is `0xFE` and `drop_legacy_ping == true`, silently drop + ban.
+* **VarInt Framing:** Read length-prefixed VarInt (max 5 bytes). If declared length > `max_handshake_bytes` (default `512`) or VarInt is malformed, silently drop + ban.
+* **Valid `next_state`:** Accept `1` (Status), `2` (Login), and `3` (Transfer, MC 1.20.5+). Any other value -> silently drop + ban.
+* **Protocol Version Range Filtering:** Each route (and `default_backend`) supports an optional `allowed_protocol_range = [min, max]` (e.g., `[763, 770]`). If configured and the handshake's `protocol_version` falls outside `[min, max]`, silently drop + ban.
+* **Post-Handshake Stall Protection:** After receiving a valid Handshake, wait at most `post_handshake_timeout_ms` (default `2000 ms`) for the next packet (`Status Request` for state `1`, or `Login Start` for states `2`/`3`) **before** opening a backend socket. If the client stalls, silently drop + ban.
+* **Pre-Encryption `Login Start` Validation (`next_state == 2` or `3`):**
+  * Read and buffer the `Login Start` packet (`packet_id == 0x00`, max `256` bytes).
+  * **Version-Agnostic Parsing:** Because Minecraft changed optional UUID/signature fields across 1.19–1.21+, parse **only** `[packet_length: VarInt] [packet_id == 0x00: VarInt] [username_len: VarInt] [username: UTF-8 bytes]` and **ignore any trailing bytes** in the packet.
+  * Validate the username string: must be `3..=16` ASCII bytes matching `^[a-zA-Z0-9_]{3,16}$`. Invalid usernames -> silently drop + ban.
+  * Enforce a **per-username login rate limit** (stops distributed botnets targeting the same account from many IPs).
+* **Modded Server Support (CRITICAL):**
+  * Modded clients (Forge, NeoForge, FML) append null-delimited tags to the handshake hostname (e.g., `mc.example.com\0FML2\0`, `mc.example.com\0FML3\0`, `mc.example.com\0FORGE`).
+  * **Normalization (for routing/allowlist only):** Split on the first `\0` byte (keep index `0`), strip any trailing DNS dot (`.`), and convert to ASCII lowercase.
+  * **Verbatim Replay:** Buffer the original, unmodified bytes for both the Handshake and the first post-handshake packet, and forward them verbatim to the backend after the PPv2 header so modded servers receive their intact handshake metadata.
+
+---
+
+## 8. Rate Limits, Timeouts & Failsafes (Defaults)
+
+| Rule | Default | Action on Violation |
+| --- | --- | --- |
+| External IP/CIDR Feed Match (`nftables`) | Active when configured | Immediate L4 silent drop (TCP & UDP) |
+| GeoIP Country / ASN Policy Match | Active when configured | TCP: Silent drop + **60m** ban; UDP: Silent drop |
+| Kernel SYN Throttle (Per-IP, `nftables`) | `10 / 3s` (burst `15`) | Silent drop excess SYNs (no ban) |
+| Kernel UDP Throttle (Per-IP, `nftables`) | `200 / s` (burst `300`) | Silent drop excess UDP packets (no ban) |
+| Handshake Read Timeout | `2500 ms` | Silent drop + **5m** ban |
+| Post-Handshake Stall Timeout | `2000 ms` | Silent drop + **10m** ban |
+| Backend Connect Timeout | `2000 ms` | Fail fast & close client socket (no ban) |
+| Max Handshake / Login Start Size | `512 B` / `256 B` | Silent drop + **15m** ban |
+| Malformed / Non-MC Garbage | 1st offense | Silent drop + **30m** ban |
+| Protocol Version Out of Range | 1st offense | Silent drop + **30m** ban |
+| Hostname Mismatch (`strict_hostname = true`) | 1st offense | Silent drop + **30m** ban |
+| Invalid `Login Start` Username | 1st offense | Silent drop + **30m** ban |
+| Status Ping Rate (Per-IP) | `5 / 10s` (burst `8`) | Silent drop + **10m** ban |
+| Login / Transfer Rate (Per-IP) | `3 / 60s` (burst `5`) | Silent drop + **15m** ban |
+| Login Rate (Per-Username) | `5 / 60s` (burst `8`) | Silent drop excess (no IP ban unless IP limit hit) |
+| Max Concurrent Handshakes (Per-IP) | `4` | Drop excess; **10m** ban if sustained |
+| Global New Connection Cap | `150 / sec` | Drop excess without banning |
+| Rate-Limiter Map Cap | `65,536` | Evict oldest/expired entries (prevents OOM) |
+| UDP Session Caps (Global / Per-IP) | `4096` / `4` | Silently drop new sessions (no ban) |
+| UDP Session Idle Timeout | `30 s` | Close ephemeral backend UDP socket |
+
+* **Clean Shutdown:** Trap `SIGINT` and `SIGTERM`, stop accepting connections, remove the admin Unix socket, and delete the proxy's dedicated `nftables` table (`inet mc_stealth_proxy`) so no orphaned kernel rules remain.
+* **Observability:** Structured JSON logs (`tracing`) + optional local Prometheus `/metrics` endpoint (active TCP/UDP sessions, drops by reason, active bans, external feed range count).
+
+---
+
+## 9. Runtime Management: Hot-Reload & Admin CLI
+
+### `SIGHUP` Atomic Config Hot-Reload
+
+* Store live runtime config and GeoIP readers behind `arc_swap::ArcSwap<RuntimeState>`.
+* On `SIGHUP`, parse and validate the entire new `config.toml`, reload `.mmdb` databases, and trigger an external feed refresh **before** swapping live state:
+  * If valid: atomically swap `routes`, `default_backend`, `allowlist_cidrs`, `strict_hostname`, `drop_legacy_ping`, `dry_run`, `[limits]`, `[geoip]`, and `[external_blocklists]` without dropping existing player connections.
+  * If invalid: log the validation error and keep the previous known-good config running without crashing.
+* Changes to `listen_addr`, `udp_routes` bind addresses, or `admin_socket` require a full restart (log a warning if changed during reload).
+
+### Local Unix-Socket Admin CLI (NDJSON Protocol)
+
+* The daemon listens on a local Unix domain socket (default `/run/mc-proxy/mc-proxy.sock`, permissions `0600`).
+* **Wire Format:** Newline-delimited JSON (NDJSON), bounded to max `1024` bytes per request/response line:
+  * Requests (`AdminRequest` tagged enum):
+    * `{"cmd":"status"}`
+    * `{"cmd":"ban","ip":"203.0.113.5","ttl_secs":900,"reason":"manual","force":false}`
+    * `{"cmd":"unban","ip":"203.0.113.5"}`
+    * `{"cmd":"reload"}`
+  * Responses (`AdminResponse` tagged enum):
+    * `{"ok":true,"data":{...}}`
+    * `{"ok":false,"error":"..."}`
+* **CLI Subcommands:** The same `mc-proxy` binary acts as the daemon (default / `--config <path>`) and the CLI client (`mc-proxy status`, `mc-proxy ban <ipv4> <ttl_secs> [reason] [--force]`, `mc-proxy unban <ipv4>`, `mc-proxy reload`). `mc-proxy status` exits `0` on `ok: true` and non-zero on failure so it doubles as the container `HEALTHCHECK`.
+
+---
+
+## 10. WireGuard Backend Tunnel Setup (Encrypted Routing)
+
+Do **not** embed WireGuard inside the Rust binary. Use Linux 6.x's native kernel WireGuard module on the proxy host (or as a sibling container sharing `network_mode: host`).
+
+* **Topology:**
+  * Proxy host runs `wg0` (e.g., `10.10.0.1/24`, UDP listen port `51820`).
+  * Each backend Minecraft host joins as a WireGuard peer (e.g., `10.10.0.2/32`, `10.10.0.3/32`).
+* **MTU Requirement:** Set `MTU = 1420` on both proxy and backend WireGuard interfaces to prevent fragmentation of large Minecraft chunk packets. For **Geyser/Bedrock** backends using PPv2 over WireGuard, set Geyser's `mtu: 1360` (or lower) in `config.yml` to leave headroom for the 28-byte PPv2 header inside the `1420`-byte tunnel.
+* **Proxy Integration:** Point `routes.<host>.target` and `udp_routes[].target` directly at the backend's WireGuard IP (e.g., `"10.10.0.2:25566"`, `"10.10.0.2:19132"`, `"10.10.0.2:24454"`). The kernel encrypts backend traffic transparently while PPv2 preserves the player's real public IP.
+* **Allowlist Note:** Include the WireGuard subnet (`10.10.0.0/24`) in `allowlist_cidrs` so backend traffic can never be accidentally banned.
+
+---
+
+## 11. HAProxy PROXY Protocol v2 (IPv4 TCP & UDP)
+
+Implement PPv2 natively (fixed 28-byte buffer for IPv4) when `proxy_protocol == true`:
+
+* Bytes `0..12`: `\x0D\x0A\x0D\x0A\x00\x0D\x0A\x51\x55\x49\x54\x0A`
+* Byte `12`: `0x21` (Version `2`, Command `PROXY`)
+* Byte `13`: `0x11` for TCP (`AF_INET` + `STREAM`) **or** `0x12` for UDP (`AF_INET` + `DGRAM`)
+* Bytes `14..16`: `0x00, 0x0C` (Length = 12, big-endian)
+* Bytes `16..20`: Client IPv4 octets
+* Bytes `20..24`: Proxy local IPv4 octets
+* Bytes `24..26`: Client source port (big-endian `u16`)
+* Bytes `26..28`: Proxy destination port (big-endian `u16`)
+
+---
+
+## 12. Swappable Kernel Blocklist Interface (`nft -f -`)
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv4Range {
+    pub start: Ipv4Addr,
+    pub end: Ipv4Addr,
+}
+
+#[async_trait]
+pub trait Blocklist: Send + Sync {
+    async fn init(&self) -> Result<(), BlocklistError>;
+    async fn sync_allowlist_ranges(&self, ranges: &[Ipv4Range]) -> Result<(), BlocklistError>;
+    async fn sync_external_ranges(&self, ranges: &[Ipv4Range]) -> Result<(), BlocklistError>;
+    async fn ban_ipv4(&self, ip: Ipv4Addr, ttl: Duration, reason: &str) -> Result<(), BlocklistError>;
+    async fn unban_ipv4(&self, ip: Ipv4Addr) -> Result<(), BlocklistError>;
+    async fn active_ban_count(&self) -> Result<usize, BlocklistError>;
+    async fn cleanup(&self) -> Result<(), BlocklistError>;
+}
+```
+
+* **`NftablesBlocklist` (Linux prod):**
+  * **Implementation:** Pipe atomic nftables batch scripts into `/usr/sbin/nft -f -` via `tokio::process::Command` (`stdin(Stdio::piped())`). Do **not** write raw Netlink/`unsafe` C FFI bindings.
+  * **Idempotent Startup:** `init()` MUST cleanly flush/delete any pre-existing `inet mc_stealth_proxy` table (`add table inet mc_stealth_proxy; delete table inet mc_stealth_proxy;` followed by creating the table, sets, and chains in one atomic batch) so restarts after `SIGKILL`/power loss never fail.
+  * Sets:
+    * `allowlist_v4 { type ipv4_addr; flags interval; }`
+    * `external_block_v4 { type ipv4_addr; flags interval; }`
+    * `banned_v4 { type ipv4_addr; flags timeout; }`
+  * `input` chain (strict order, covering TCP `<listen_port>` and any configured UDP ports `<udp_ports>`):
+    1. `ip saddr @allowlist_v4 tcp dport <listen_port> accept` (and `udp dport { <udp_ports> } accept` if UDP routes configured)
+    2. `ip saddr @external_block_v4 tcp dport <listen_port> drop` (and `udp dport { <udp_ports> } drop`)
+    3. `ip saddr @banned_v4 tcp dport <listen_port> drop` (and `udp dport { <udp_ports> } drop`)
+    4. `tcp dport <listen_port> ct state new meter syn_flood_v4 { ip saddr limit rate over <syn_rate> burst <syn_burst> packets } drop`
+    5. `udp dport { <udp_ports> } meter udp_flood_v4 { ip saddr limit rate over <udp_rate> burst <udp_burst> packets } drop` (when UDP routes configured)
+  * `output` chain: `ip daddr @banned_v4 tcp sport <listen_port> tcp flags & (fin | rst) != 0 drop`
+* **`MemoryBlocklist` (Tests / Dry-Run):** Bounded in-memory sets/maps for unit/integration testing without `CAP_NET_ADMIN`.
+
+---
+
+## 13. Config Schema (`config.toml`) & Module Layout
+
+```toml
+listen_addr = "0.0.0.0:25565"
+admin_socket = "/run/mc-proxy/mc-proxy.sock"
+dry_run = false
+strict_hostname = true
+drop_legacy_ping = true
+allowlist_cidrs = ["127.0.0.1/32", "192.168.0.0/16", "10.10.0.0/24"]
+metrics_addr = "127.0.0.1:9090" # Optional Prometheus endpoint
+
+[external_blocklists]
+enabled = true
+refresh_interval_secs = 3600
+max_entries = 250000
+sources = [
+  "/etc/mc-proxy/feeds/local_blocklist.txt",
+  "https://example.com/minecraft-scanners-ipv4.txt",
+]
+
+[geoip]
+country_db_path = "/etc/mc-proxy/geoip/GeoLite2-Country.mmdb"
+asn_db_path = "/etc/mc-proxy/geoip/GeoLite2-ASN.mmdb"
+ban_ttl_secs = 3600
+country_mode = "disabled" # "disabled" | "allowlist" | "blocklist"
+countries = ["US", "CA"]
+asn_mode = "disabled"     # "disabled" | "allowlist" | "blocklist"
+asns = [14061, 16509]     # Example datacenter ASNs
+
+[limits]
+syn_per_3s = 10
+syn_burst = 15
+udp_packets_per_sec = 200
+udp_burst = 300
+handshake_timeout_ms = 2500
+post_handshake_timeout_ms = 2000
+backend_connect_timeout_ms = 2000
+max_handshake_bytes = 512
+max_login_start_bytes = 256
+global_conn_per_sec = 150
+max_concurrent_handshakes_per_ip = 4
+max_ratelimit_entries = 65536
+max_udp_sessions = 4096
+max_udp_sessions_per_ip = 4
+udp_session_timeout_secs = 30
+status_per_10s = 5
+status_burst = 8
+login_per_60s = 3
+login_burst = 5
+username_login_per_60s = 5
+username_login_burst = 8
+
+[default_backend] # Optional; used only if strict_hostname = false
+target = "10.10.0.2:25566"
+proxy_protocol = true
+# allowed_protocol_range = [763, 770] # Optional [min, max]
+
+[routes."mc.example.com"]
+target = "10.10.0.2:25566"
+proxy_protocol = true
+allowed_protocol_range = [763, 770]
+
+[routes."modded.example.com"]
+target = "10.10.0.3:25567"
+proxy_protocol = true
+allowed_protocol_range = [763, 770]
+
+# Optional UDP routes for Geyser/Bedrock and Voice Chat mods
+[[udp_routes]]
+name = "bedrock-geyser"
+listen_addr = "0.0.0.0:19132"
+target = "10.10.0.2:19132"
+proxy_protocol = true
+require_active_tcp = false
+validate_raknet_magic = true
+
+[[udp_routes]]
+name = "simple-voice-chat"
+listen_addr = "0.0.0.0:24454"
+target = "10.10.0.2:24454"
+proxy_protocol = false
+require_active_tcp = true
+validate_raknet_magic = false
+```
+
+```text
+src/
+├── lib.rs             # Library root (exposes modules for integration tests)
+├── main.rs            # CLI entrypoint (daemon vs admin client), signals (SIGINT/SIGTERM/SIGHUP)
+├── config.rs          # TOML parsing, validation, and ArcSwap atomic hot-reload
+├── admin.rs           # Local Unix-socket NDJSON server & CLI client (status/ban/unban/reload)
+├── proxy.rs           # TCP listener (EMFILE backoff), TCP_NODELAY/keepalive, refcounted active_tcp_ips
+├── udp_proxy.rs       # Bounded UDP forwarder (RakNet validation, TCP-gated voice chat, PPv2 Geyser)
+├── feeds.rs           # Bounded external IP/CIDR feed fetcher, parser, range aggregator & refresher
+├── geoip.rs           # MaxMind GeoLite2 Country & ASN lookup + policy evaluator
+├── mc_protocol.rs     # Bounded VarInt, Handshake, Login Start parser + modded hostname normalizer
+├── ppv2.rs            # 28-byte IPv4 PROXY protocol v2 encoder (TCP STREAM 0x11 & UDP DGRAM 0x12)
+├── ratelimit.rs       # Bounded per-IP & per-username token buckets + concurrent handshake tracker
+├── blocklist/
+│   ├── mod.rs         # Blocklist trait & Ipv4Range type
+│   ├── nftables.rs    # Linux nftables implementation (atomic `nft -f -` batches)
+│   └── memory.rs      # In-memory implementation for tests/dry-run
+└── metrics.rs         # Tracing JSON logs + optional Prometheus exporter
+tests/
+└── integration.rs     # Mock TCP/UDP backends + full E2E test harness
+```
+
+---
+
+## 14. Hardened Deployment Specification (Distroless Docker, WireGuard & Host `sysctl`)
+
+The repository MUST include the following hardened `Dockerfile` (distroless `FROM scratch`, no shell, no package manager, pinned base tags, exec-form `HEALTHCHECK`) and `docker-compose.yml` (`cap_drop: [ALL]`, `cap_add: [NET_ADMIN]`, `read_only: true`, `no-new-privileges: true`).
+
+### Multi-Arch Distroless `Dockerfile` (`linux/amd64`, `linux/arm64`)
+
+```dockerfile
+# syntax=docker/dockerfile:1
+
+# --- Stage 1: Build Static Rust Binary ---
+FROM rust:1.85-alpine3.21 AS builder
+
+RUN apk add --no-cache musl-dev
+
+WORKDIR /app
+
+# Cache dependencies separately from source code
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src \
+    && echo "fn main() {}" > src/main.rs \
+    && echo "" > src/lib.rs \
+    && cargo build --release \
+    && rm -rf src
+
+# Build actual application
+COPY src ./src
+RUN touch src/main.rs src/lib.rs \
+    && cargo build --release --locked \
+    && strip target/release/mc-proxy
+
+# --- Stage 2: Stage Minimal Distroless Rootfs (nft + exact shared libs + certs + tzdata) ---
+FROM alpine:3.21 AS runtime-deps
+
+RUN apk add --no-cache nftables ca-certificates tzdata
+
+RUN mkdir -p \
+      /rootfs/usr/local/bin \
+      /rootfs/usr/sbin \
+      /rootfs/etc/ssl/certs \
+      /rootfs/usr/share \
+      /rootfs/etc/mc-proxy/feeds \
+      /rootfs/etc/mc-proxy/geoip \
+      /rootfs/run/mc-proxy \
+    && cp /usr/sbin/nft /rootfs/usr/sbin/nft \
+    && ldd /usr/sbin/nft \
+         | awk '/=>/ {print $3} /^\// {print $1}' \
+         | sort -u \
+         | xargs -r -I{} cp -L --parents {} /rootfs \
+    && cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt \
+    && cp -r /usr/share/zoneinfo /rootfs/usr/share/zoneinfo
+
+# --- Stage 3: Final Distroless Image (Zero Shell, Zero Package Manager) ---
+FROM scratch
+
+COPY --from=runtime-deps /rootfs /
+COPY --from=builder /app/target/release/mc-proxy /usr/local/bin/mc-proxy
+
+WORKDIR /etc/mc-proxy
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+  CMD ["/usr/local/bin/mc-proxy", "status"]
+
+ENTRYPOINT ["/usr/local/bin/mc-proxy"]
+CMD ["--config", "/etc/mc-proxy/config.toml"]
+```
+
+### `docker-compose.yml` (Hardened Host Networking + WireGuard)
+
+```yaml
+services:
+  wireguard:
+    image: lscr.io/linuxserver/wireguard:1.0.20210914
+    container_name: mc-wireguard
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      # Uncomment SYS_MODULE only if your host kernel doesn't auto-load the wireguard module
+      # - SYS_MODULE
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=America/New_York
+      - SERVERURL=auto            # Or your VPS public IP / domain
+      - SERVERPORT=51820
+      - PEERS=mc-backend-1        # Add comma-separated backend names as needed
+      - INTERNAL_SUBNET=10.10.0.0 # Proxy = 10.10.0.1, backends = 10.10.0.2+
+      - ALLOWEDIPS=10.10.0.0/24   # Split-tunnel: only route backend VPN traffic
+      - LOG_CONFS=false
+    volumes:
+      - ./wireguard:/config
+
+  mc-proxy:
+    build: .
+    image: ghcr.io/your-user/mc-proxy:latest
+    container_name: mc-proxy
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      - wireguard
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    volumes:
+      - ./config/config.toml:/etc/mc-proxy/config.toml:ro
+      - ./config/feeds:/etc/mc-proxy/feeds:ro
+      - ./config/geoip:/etc/mc-proxy/geoip:ro
+      - ./run:/run/mc-proxy
+    environment:
+      - RUST_LOG=info
+```
+
+### Host `sysctl` Tuning (`/etc/sysctl.d/99-mc-proxy.conf`)
+
+Because Docker ignores `sysctls:` under `network_mode: host`, document and apply these directly on the Linux host:
+
+```ini
+# Protect against half-open SYN floods and increase accept queue depth
+net.ipv4.tcp_syncookies = 1
+net.core.somaxconn = 4096
+net.ipv4.tcp_max_syn_backlog = 4096
+
+# Larger UDP socket buffers (16 MiB max) to prevent RcvbufErrors during Bedrock/Voice bursts
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+
+# Enable BBR congestion control for smoother WAN & WireGuard game traffic
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+
+# Required if WireGuard needs to forward traffic between peers
+net.ipv4.ip_forward = 1
+```
+
+Apply with `sudo sysctl --system`. Ensure the host/cloud firewall permits `25565/tcp` (Java Minecraft), `51820/udp` (WireGuard), and any enabled UDP route ports (`19132/udp` for Geyser/Bedrock, `24454/udp` for Voice Chat), while keeping `9090/tcp` (Prometheus) bound to `127.0.0.1`.
+
+---
+
+## 15. Definition of Done (Mandatory Verification)
+
+Do not mark the implementation complete until `cargo clippy --all-targets` passes with zero warnings and `tests/integration.rs` passes all of the following using `MemoryBlocklist` + mock TCP/UDP backends:
+
+ 1. **Valid Vanilla Handshake + Login Start:** PPv2 header bytes + exact Handshake and `Login Start` replay reach the mock backend.
+ 2. **Valid Modded Handshake (`mc.example.com\0FML3\0`):** Routes cleanly under `strict_hostname = true` AND the `\0FML3\0` suffix arrives intact at the backend.
+ 3. **Strict Hostname Rejection:** Direct-IP or unknown hostname triggers `MemoryBlocklist::ban_ipv4` and never opens a backend socket.
+ 4. **Protocol Version Out of Range:** Handshake outside `allowed_protocol_range` triggers a ban without opening a backend socket.
+ 5. **Invalid `Login Start` Username:** Malformed username (e.g., `"bad!name"` or >16 chars) triggers a ban without opening a backend socket.
+ 6. **Malformed / Oversized Packet (>512B):** Triggers ban without panicking or unbounded allocation.
+ 7. **Slowloris & Post-Handshake Stall Timeouts:** Both a stalled Handshake and a valid Handshake followed by an idle socket are dropped and banned after their respective timeouts.
+ 8. **Status Ping Flood:** Exceeding `status_burst` triggers a ban.
+ 9. **Allowlist Immunity & Precedence:** Malformed traffic, external blocklist matches, or GeoIP/ASN matches from an allowlisted IP are never banned or blocked by external feeds.
+10. **External CIDR Feed Ingestion & Aggregation:** Parsing a local test feed (with comments, blank lines, invalid lines, overlapping subnets, and adjacent `/24` blocks) deduplicates and merges them into non-overlapping `Ipv4Range` entries within bounded limits before syncing to `MemoryBlocklist`.
+11. **GeoIP & ASN Policy Evaluation:** Both `allowlist` and `blocklist` modes correctly pass or ban test IPs against a mock/test lookup provider.
+12. **Admin CLI & Atomic Hot-Reload:** Unix socket NDJSON `ban`, `unban`, and `status` commands work against `MemoryBlocklist`; valid config hot-reload updates routes without dropping an active mock connection; invalid config hot-reload logs an error and preserves the previous working config.
+13. **UDP Forwarding (TCP-Gated Voice Chat & RakNet/PPv2 Bedrock):**
+    * A datagram to a `require_active_tcp = true` route from an IP with no active TCP session is silently dropped without reaching the mock UDP backend or triggering a ban; with two active TCP sessions from the same IP, closing one keeps UDP forwarding alive until the second closes.
+    * A non-RakNet garbage datagram to a `validate_raknet_magic = true` route is silently dropped without opening a backend socket; a valid RakNet packet reaches the mock UDP backend prefixed with a valid 28-byte IPv4 PPv2 `DGRAM` (`0x12`) header and receives the backend's reply.
