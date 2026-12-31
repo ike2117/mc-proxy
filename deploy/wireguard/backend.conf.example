@@ -1,0 +1,11 @@
+[Interface]
+# Use 10.10.0.3/32 for the second backend.
+Address = 10.10.0.2/32
+MTU = 1420
+PrivateKey = <BACKEND_PRIVATE_KEY>
+
+[Peer]
+PublicKey = <PROXY_PUBLIC_KEY>
+Endpoint = <PROXY_PUBLIC_HOST>:51820
+AllowedIPs = 10.10.0.1/32
+PersistentKeepalive = 25

@@ -1,0 +1,14 @@
+[Interface]
+Address = 10.10.0.1/24
+ListenPort = 51820
+MTU = 1420
+PrivateKey = <PROXY_PRIVATE_KEY>
+
+[Peer]
+PublicKey = <BACKEND_1_PUBLIC_KEY>
+AllowedIPs = 10.10.0.2/32
+
+# Remove this peer if you only run one backend.
+[Peer]
+PublicKey = <BACKEND_2_PUBLIC_KEY>
+AllowedIPs = 10.10.0.3/32

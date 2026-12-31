@@ -1,0 +1,23 @@
+services:
+  mc-proxy:
+    build: .
+    image: ghcr.io/your-user/mc-proxy:latest
+    container_name: mc-proxy
+    restart: unless-stopped
+    network_mode: host
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    volumes:
+      - ./config:/etc/mc-proxy:ro
+      - ./run:/run/mc-proxy
+    environment:
+      - RUST_LOG=info

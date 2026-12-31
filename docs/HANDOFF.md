@@ -68,7 +68,7 @@ socket2 = "0.5"
    * **Dynamic Bans (`banned_v4`):** Silently drops inbound packets from L7-banned IPv4s (`input` hook -> `drop`, never `reject`) across both TCP and configured UDP ports.
    * **Per-IP SYN & UDP Throttling:** Applies stateless `nftables` meters on TCP `ct state new` (e.g., `10/3s` burst `15` per IPv4) and configured UDP ports (e.g., `200/s` burst `300` per IPv4) to silently drop floods before they reach userspace—without permanently banning (protecting against spoofed-IP floods).
    * **Egress Suppression:** Suppresses outbound `TCP FIN`/`RST` packets to banned IPv4s (`output` hook -> `drop`).
-2. **Tier 2 — Userspace Gatekeeper (`tokio`):** Accepts surviving TCP connections (gracefully handling `EMFILE`/`ENFILE` accept errors with a `50 ms` backoff rather than exiting), runs GeoIP/ASN policy checks, enforces strict handshake and post-handshake stall timeouts, parses the raw Minecraft Handshake packet (and `Login Start` when `next_state == 2` or `3`), checks protocol version range, hostname rules, and IP/username rate limits, and either bans or routes the connection.
+2. **Tier 2 — Userspace Gatekeeper (`tokio`):** Accepts surviving TCP connections (gracefully handling `EMFILE`/`ENFILE` accept errors with a `50 ms` backoff rather than exiting, and retrying at once after interrupted, aborted or reset connections), runs GeoIP/ASN policy checks, enforces strict handshake and post-handshake stall timeouts, parses the raw Minecraft Handshake packet (and `Login Start` when `next_state == 2` or `3`), checks protocol version range, hostname rules, and IP/username rate limits, and either bans or routes the connection.
 3. **Tier 3 — Stream Forwarder & PPv2 Injector:** Connects to the resolved backend (locally or over WireGuard) with a strict `backend_connect_timeout_ms` (default `2000 ms`), enables `TCP_NODELAY` (`set_nodelay(true)`) and TCP keepalives on both client and backend sockets, registers the client's IPv4 in the bounded, **reference-counted** `active_tcp_ips: HashMap<Ipv4Addr, u32>` (incrementing on connect, decrementing on disconnect, and removing only when the count hits `0` so players sharing a NAT/CGNAT IP don't disconnect each other's voice chat), writes the binary HAProxy PROXY protocol v2 header (if enabled for that backend), replays **all exact raw buffered bytes** from Tier 2 (Handshake + first post-handshake packet), and pipes both sockets bidirectionally (`tokio::io::copy_bidirectional`).
 
 ### Critical Silent-Drop Sequence
@@ -87,7 +87,7 @@ When Tier 2 flags an offending IP:
 Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supporting two modes per configured `[[udp_routes]]` listener:
 
 1. **TCP-Gated Mode (`require_active_tcp = true`, e.g., Simple Voice Chat / Plasmo Voice on `24454/udp`):**
-   * Before creating a UDP session or forwarding a datagram, check if the source IPv4 has a refcount `> 0` in `active_tcp_ips` (or is in `allowlist_cidrs`).
+   * Before creating a UDP session or forwarding a datagram, check if the source IPv4 has a positive login/transfer refcount (status connections never grant voice access) (or is in `allowlist_cidrs`).
    * If not, **silently drop** the datagram immediately without opening a backend socket or banning the IP.
 2. **Direct Bedrock Mode (`require_active_tcp = false`, e.g., Geyser/Floodgate on `19132/udp`):**
    * Check GeoIP/ASN policy (unless allowlisted); if blocked, silently drop the datagram (do **not** auto-ban on raw UDP).
@@ -124,7 +124,7 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 ## 7. Minecraft L7 Inspection & Modded Compatibility
 
 * **Inspection Boundary:** Inspect the initial **Handshake packet** (`packet_id == 0x00`) and the **first post-handshake packet** (pre-encryption). Do not MITM or decrypt post-login traffic.
-* **Legacy Ping (`0xFE`):** If the first byte is `0xFE` and `drop_legacy_ping == true`, silently drop + ban.
+* **Legacy Ping (`0xFE`):** Distinguish legacy pings from valid modern Handshake lengths of 254, 382 and 510 bytes under the same handshake deadline. If a legacy ping is detected and `drop_legacy_ping == true`, silently drop + ban. With the flag disabled, close unsupported legacy pings without banning. Only `FE`, `FE 01` and `FE 01 FA` are legacy pings. Any other `0xFE` prefix goes through normal frame validation and its bans.
 * **VarInt Framing:** Read length-prefixed VarInt (max 5 bytes). If declared length > `max_handshake_bytes` (default `512`) or VarInt is malformed, silently drop + ban.
 * **Valid `next_state`:** Accept `1` (Status), `2` (Login), and `3` (Transfer, MC 1.20.5+). Any other value -> silently drop + ban.
 * **Protocol Version Range Filtering:** Each route (and `default_backend`) supports an optional `allowed_protocol_range = [min, max]` (e.g., `[763, 770]`). If configured and the handshake's `protocol_version` falls outside `[min, max]`, silently drop + ban.
@@ -166,7 +166,7 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 | UDP Session Caps (Global / Per-IP) | `4096` / `4` | Silently drop new sessions (no ban) |
 | UDP Session Idle Timeout | `30 s` | Close ephemeral backend UDP socket |
 
-* **Clean Shutdown:** Trap `SIGINT` and `SIGTERM`, stop accepting connections, remove the admin Unix socket, and delete the proxy's dedicated `nftables` table (`inet mc_stealth_proxy`) so no orphaned kernel rules remain.
+* **Clean Shutdown:** Trap `SIGINT` and `SIGTERM`, stop accepting connections, remove the admin Unix socket, and delete the proxy's dedicated `nftables` table (`inet mc_stealth_proxy`) so no orphaned kernel rules remain. Both signals must also work during startup, including while a feed download or DNS lookup is stalled.
 * **Observability:** Structured JSON logs (`tracing`) + optional local Prometheus `/metrics` endpoint (active TCP/UDP sessions, drops by reason, active bans, external feed range count).
 
 ---
@@ -199,7 +199,7 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 
 ## 10. WireGuard Backend Tunnel Setup (Encrypted Routing)
 
-Do **not** embed WireGuard inside the Rust binary. Use Linux 6.x's native kernel WireGuard module on the proxy host (or as a sibling container sharing `network_mode: host`).
+Do **not** embed WireGuard inside the Rust binary. Use Linux 6.x's native kernel WireGuard module on the proxy host and backend hosts, managed by `wg-quick@wg0`.
 
 * **Topology:**
   * Proxy host runs `wg0` (e.g., `10.10.0.1/24`, UDP listen port `51820`).
@@ -355,6 +355,7 @@ src/
 ├── main.rs            # CLI entrypoint (daemon vs admin client), signals (SIGINT/SIGTERM/SIGHUP)
 ├── config.rs          # TOML parsing, validation, and ArcSwap atomic hot-reload
 ├── admin.rs           # Local Unix-socket NDJSON server & CLI client (status/ban/unban/reload)
+├── bans.rs            # Bounded automatic ban batches and commit acknowledgements
 ├── proxy.rs           # TCP listener (EMFILE backoff), TCP_NODELAY/keepalive, refcounted active_tcp_ips
 ├── udp_proxy.rs       # Bounded UDP forwarder (RakNet validation, TCP-gated voice chat, PPv2 Geyser)
 ├── feeds.rs           # Bounded external IP/CIDR feed fetcher, parser, range aggregator & refresher
@@ -439,40 +440,16 @@ ENTRYPOINT ["/usr/local/bin/mc-proxy"]
 CMD ["--config", "/etc/mc-proxy/config.toml"]
 ```
 
-### `docker-compose.yml` (Hardened Host Networking + WireGuard)
+### `docker-compose.yml` (Host Networking with Native WireGuard)
 
 ```yaml
 services:
-  wireguard:
-    image: lscr.io/linuxserver/wireguard:1.0.20210914
-    container_name: mc-wireguard
-    restart: unless-stopped
-    network_mode: host
-    cap_add:
-      - NET_ADMIN
-      # Uncomment SYS_MODULE only if your host kernel doesn't auto-load the wireguard module
-      # - SYS_MODULE
-    environment:
-      - PUID=1000
-      - PGID=1000
-      - TZ=America/New_York
-      - SERVERURL=auto            # Or your VPS public IP / domain
-      - SERVERPORT=51820
-      - PEERS=mc-backend-1        # Add comma-separated backend names as needed
-      - INTERNAL_SUBNET=10.10.0.0 # Proxy = 10.10.0.1, backends = 10.10.0.2+
-      - ALLOWEDIPS=10.10.0.0/24   # Split-tunnel: only route backend VPN traffic
-      - LOG_CONFS=false
-    volumes:
-      - ./wireguard:/config
-
   mc-proxy:
     build: .
     image: ghcr.io/your-user/mc-proxy:latest
     container_name: mc-proxy
     restart: unless-stopped
     network_mode: host
-    depends_on:
-      - wireguard
     cap_drop:
       - ALL
     cap_add:
@@ -485,9 +462,7 @@ services:
         soft: 65535
         hard: 65535
     volumes:
-      - ./config/config.toml:/etc/mc-proxy/config.toml:ro
-      - ./config/feeds:/etc/mc-proxy/feeds:ro
-      - ./config/geoip:/etc/mc-proxy/geoip:ro
+      - ./config:/etc/mc-proxy:ro
       - ./run:/run/mc-proxy
     environment:
       - RUST_LOG=info
@@ -512,7 +487,7 @@ net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 
 # Required if WireGuard needs to forward traffic between peers
-net.ipv4.ip_forward = 1
+# net.ipv4.ip_forward = 1
 ```
 
 Apply with `sudo sysctl --system`. Ensure the host/cloud firewall permits `25565/tcp` (Java Minecraft), `51820/udp` (WireGuard), and any enabled UDP route ports (`19132/udp` for Geyser/Bedrock, `24454/udp` for Voice Chat), while keeping `9090/tcp` (Prometheus) bound to `127.0.0.1`.

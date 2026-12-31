@@ -1,0 +1,390 @@
+#![forbid(unsafe_code)]
+#![deny(warnings)]
+#![deny(clippy::all)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+pub mod admin;
+mod bans;
+use std::sync::atomic::{AtomicBool, Ordering};
+pub mod blocklist;
+pub mod config;
+pub mod feeds;
+pub mod geoip;
+pub mod mc_protocol;
+pub mod metrics;
+pub mod ppv2;
+pub mod proxy;
+pub mod ratelimit;
+pub mod udp_proxy;
+
+use anyhow::{ensure, Result};
+use arc_swap::ArcSwap;
+use blocklist::{contains, memory::MemoryBlocklist, Blocklist, Full, Ipv4Range, RECLAIM};
+use config::Config;
+use ratelimit::{Counts, Rates};
+use std::{net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
+use tokio::{net::TcpListener, sync::Mutex, task::JoinSet};
+use tokio_util::sync::CancellationToken;
+
+pub struct RuntimeState {
+    pub config: Config,
+    db: Arc<dyn geoip::Lookup>,
+    allow: Vec<Ipv4Range>,
+    pub external: Vec<Ipv4Range>,
+    pub firewall: Arc<dyn Blocklist>,
+}
+impl RuntimeState {
+    async fn load(
+        path: PathBuf,
+        live: Arc<dyn Blocklist>,
+        dry: Arc<MemoryBlocklist>,
+        lookup: Option<Arc<dyn geoip::Lookup>>,
+    ) -> Result<Self> {
+        let (config, db) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let c = Config::read(&path)?;
+            let db: Arc<dyn geoip::Lookup> = match lookup {
+                Some(db) => db,
+                None => Arc::new(geoip::Databases::open(&c.geoip)?),
+            };
+            Ok((c, db))
+        })
+        .await??;
+        let external = config.external_blocklists.load().await?;
+        let allow = feeds::merge(&config.allowlist_cidrs);
+        let firewall: Arc<dyn Blocklist> = if config.dry_run { dry } else { live };
+        Ok(Self {
+            config,
+            db,
+            external,
+            allow,
+            firewall,
+        })
+    }
+    pub fn allowed(&self, ip: Ipv4Addr) -> bool {
+        contains(&self.allow, ip)
+    }
+    pub fn geo_blocked(&self, ip: Ipv4Addr) -> bool {
+        !self.allowed(ip) && self.config.geoip.blocked(ip, self.db.as_ref())
+    }
+}
+// A shutdown request interrupted the operation. This is not a failure.
+#[derive(Debug)]
+struct Stopping;
+impl std::fmt::Display for Stopping {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("proxy stopping")
+    }
+}
+impl std::error::Error for Stopping {}
+// While an allowlist replacement is committing, protect both generations.
+// The reload lock guarantees only one pending generation, including on abort.
+struct PendingAllow<'a>(&'a parking_lot::Mutex<Vec<Ipv4Range>>);
+impl Drop for PendingAllow<'_> {
+    fn drop(&mut self) {
+        self.0.lock().clear();
+    }
+}
+pub struct App {
+    path: PathBuf,
+    live: Arc<dyn Blocklist>,
+    dry: Arc<MemoryBlocklist>,
+    lookup: Option<Arc<dyn geoip::Lookup>>,
+    pub state: ArcSwap<RuntimeState>,
+    changes: Mutex<()>,
+    pending_allow: parking_lot::Mutex<Vec<Ipv4Range>>,
+    reporting: Mutex<()>,
+    reload_lock: Mutex<()>,
+    live_owned: AtomicBool,
+    bans: bans::Bans,
+    voice: Counts,
+    reloaded: tokio::sync::watch::Sender<()>,
+    pub active: Counts,
+    handshakes: Counts,
+    rates: parking_lot::Mutex<Rates>,
+    udp: udp_proxy::Quota,
+    metrics: metrics::Metrics,
+    pub stop: CancellationToken,
+}
+impl App {
+    pub async fn start(path: PathBuf, live: Arc<dyn Blocklist>) -> Result<Arc<Self>> {
+        Self::with_lookup(path, live, None).await
+    }
+    pub async fn with_lookup(
+        path: PathBuf,
+        live: Arc<dyn Blocklist>,
+        lookup: Option<Arc<dyn geoip::Lookup>>,
+    ) -> Result<Arc<Self>> {
+        let dry = Arc::new(MemoryBlocklist::default());
+        let state =
+            RuntimeState::load(path.clone(), live.clone(), dry.clone(), lookup.clone()).await?;
+        let rates = parking_lot::Mutex::new(Rates::new(&state.config.limits));
+        Ok(Arc::new(Self {
+            path,
+            live,
+            dry,
+            lookup,
+            state: ArcSwap::from_pointee(state),
+            changes: Mutex::new(()),
+            pending_allow: Default::default(),
+            reporting: Mutex::new(()),
+            reload_lock: Mutex::new(()),
+            live_owned: AtomicBool::new(false),
+            bans: Default::default(),
+            voice: Counts::default(),
+            reloaded: tokio::sync::watch::channel(()).0,
+            active: Counts::default(),
+            handshakes: Counts::default(),
+            rates,
+            udp: Default::default(),
+            metrics: Default::default(),
+            stop: CancellationToken::new(),
+        }))
+    }
+    pub async fn reload(&self) -> Result<()> {
+        let _reload = self.reload_lock.lock().await;
+        let loading = RuntimeState::load(
+            self.path.clone(),
+            self.live.clone(),
+            self.dry.clone(),
+            self.lookup.clone(),
+        );
+        let next = tokio::select! {
+            _ = self.stop.cancelled() => anyhow::bail!("proxy stopping"),
+            result = loading => result?,
+        };
+        ensure!(!self.stop.is_cancelled(), "proxy stopping");
+        let old = self.state.load_full();
+        if !next.config.same_listeners(&old.config) {
+            tracing::warn!("listener changes require restart");
+            anyhow::bail!("listener changes require restart")
+        }
+        let switched = old.config.dry_run != next.config.dry_run;
+        let _mode = if switched {
+            Some(self.changes.lock().await)
+        } else {
+            None
+        };
+        let _pending = if !switched && old.allow != next.allow {
+            let _guard = self.changes.lock().await;
+            *self.pending_allow.lock() = next.allow.clone();
+            Some(PendingAllow(&self.pending_allow))
+        } else {
+            None
+        };
+        if let Err(e) = self.apply(&next, switched).await {
+            if switched && self.live_owned.load(Ordering::Acquire) && old.config.dry_run {
+                if let Err(cleanup) = self.release_live().await {
+                    tracing::error!(%cleanup, activation = %e, "firewall activation rollback failed");
+                }
+            }
+            return Err(e);
+        }
+        // Wait for readers of the retiring firewall and publish the new mode
+        // before allowing another status or metrics query.
+        let _reports = if switched {
+            Some(self.reporting.lock().await)
+        } else {
+            None
+        };
+        if switched {
+            if next.config.dry_run {
+                self.release_live().await?;
+            } else {
+                self.dry.cleanup().await?;
+            }
+        }
+        self.state.store(Arc::new(next));
+        self.reloaded.send_replace(());
+        tracing::info!("configuration reloaded");
+        Ok(())
+    }
+    // Mark ownership before starting nft. Cancellation after a kernel commit
+    // can precede publication of the new ArcSwap snapshot.
+    async fn apply(&self, state: &RuntimeState, initial: bool) -> Result<()> {
+        if initial && !state.config.dry_run {
+            state.firewall.check_access().await?;
+            self.live_owned.store(true, Ordering::Release);
+        }
+        tokio::select! {
+            _ = self.stop.cancelled() => Err(Stopping.into()),
+            result = state.firewall.apply(&state.config, &state.allow, &state.external, initial) => result,
+        }
+    }
+    async fn release_live(&self) -> Result<()> {
+        self.live.cleanup().await?;
+        self.live_owned.store(false, Ordering::Release);
+        Ok(())
+    }
+    async fn report(&self) -> Result<(Arc<RuntimeState>, usize)> {
+        let _guard = self.reporting.lock().await;
+        ensure!(!self.stop.is_cancelled(), "proxy stopping");
+        let state = self.state.load_full();
+        let count = state.firewall.active_ban_count().await?;
+        Ok((state, count))
+    }
+    fn immune(&self, ip: Ipv4Addr) -> bool {
+        let pending = self.pending_allow.lock();
+        self.state.load().allowed(ip) || contains(&pending, ip)
+    }
+    pub async fn unban(&self, ip: Ipv4Addr) -> Result<()> {
+        let _guard = self.changes.lock().await;
+        ensure!(!self.stop.is_cancelled(), "proxy stopping");
+        self.state.load_full().firewall.unban_ipv4(ip).await
+    }
+    async fn cleanup(&self) -> Result<()> {
+        if self.live_owned.load(Ordering::Acquire) {
+            self.release_live().await?;
+        }
+        self.dry.cleanup().await
+    }
+    pub async fn ban(&self, ip: Ipv4Addr, secs: u64, reason: &str, force: bool) -> Result<()> {
+        ensure!((1..=31536000).contains(&secs), "invalid ban ttl");
+        // Wait for expired bans to release their slots without blocking others.
+        for _ in 0..3 {
+            match self.try_ban(ip, secs, reason, force).await {
+                Err(e) if e.is::<Full>() => tokio::time::sleep(RECLAIM).await,
+                result => return result,
+            }
+        }
+        self.try_ban(ip, secs, reason, force).await
+    }
+    async fn try_ban(&self, ip: Ipv4Addr, secs: u64, reason: &str, force: bool) -> Result<()> {
+        let _guard = self.changes.lock().await;
+        ensure!(!self.stop.is_cancelled(), "proxy stopping");
+        let s = self.state.load_full();
+        ensure!(force || !self.immune(ip), "address is allowlisted");
+        s.firewall
+            .ban_ipv4(ip, Duration::from_secs(secs), reason)
+            .await?;
+        tracing::info!(%ip,secs,reason,"ban added");
+        Ok(())
+    }
+    async fn periodic(&self) -> Result<()> {
+        let mut changes = self.reloaded.subscribe();
+        loop {
+            let secs = self
+                .state
+                .load()
+                .config
+                .external_blocklists
+                .refresh_interval_secs;
+            tokio::select! {
+                _ = self.stop.cancelled() => return Ok(()),
+                changed = changes.changed() => {
+                    changed?;
+                    continue;
+                }
+                _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+            }
+            tokio::select! {
+                _ = self.stop.cancelled() => return Ok(()),
+                changed = changes.changed() => changed?,
+                result = self.refresh_feeds() => {
+                    if let Err(e) = result {
+                        tracing::error!(%e, "feed update failed");
+                    }
+                }
+            }
+        }
+    }
+    async fn refresh_feeds(&self) -> Result<()> {
+        let old = self.state.load_full();
+        if !old.config.external_blocklists.enabled {
+            return Ok(());
+        }
+        let external = old.config.external_blocklists.load().await?;
+        let _reload = self.reload_lock.lock().await;
+        // Discard a download that raced with publication of a newer config.
+        if !Arc::ptr_eq(&old, &self.state.load_full()) || self.stop.is_cancelled() {
+            return Ok(());
+        }
+        old.firewall.sync_external_ranges(&external).await?;
+        self.state.store(Arc::new(RuntimeState {
+            config: old.config.clone(),
+            db: old.db.clone(),
+            allow: old.allow.clone(),
+            external,
+            firewall: old.firewall.clone(),
+        }));
+        Ok(())
+    }
+    pub async fn serve(self: Arc<Self>) -> Result<()> {
+        let startup = self.reload_lock.lock().await;
+        let s = self.state.load_full();
+        let c = &s.config;
+        let tcp = TcpListener::bind(c.listen_addr).await?;
+        let mut udp = Vec::new();
+        for route in &c.udp_routes {
+            udp.push(udp_proxy::bind(route.listen_addr)?)
+        }
+        let metrics = match c.metrics_addr {
+            Some(a) => Some(TcpListener::bind(a).await?),
+            None => None,
+        };
+        let (admin, _socket) = admin::bind(&c.admin_socket).await?;
+        if let Err(e) = self.apply(&s, true).await {
+            let cleaned = self.cleanup().await;
+            if e.is::<Stopping>() {
+                return cleaned;
+            }
+            if let Err(err) = cleaned {
+                tracing::error!(%err,"startup cleanup failed")
+            }
+            return Err(e);
+        }
+        drop(startup);
+        let mut jobs = JoinSet::new();
+        jobs.spawn(bans::Bans::run(self.clone()));
+        jobs.spawn(proxy::listen(self.clone(), tcp));
+        jobs.spawn(admin::listen(self.clone(), admin));
+        for (i, socket) in udp.into_iter().enumerate() {
+            jobs.spawn(udp_proxy::listen(self.clone(), socket, i));
+        }
+        if let Some(m) = metrics {
+            jobs.spawn(metrics::listen(self.clone(), m));
+        }
+        let app = self.clone();
+        jobs.spawn(async move { app.periodic().await });
+        tracing::info!(addr=%c.listen_addr,dry_run=c.dry_run,"listening");
+        drop(s);
+        let result = tokio::select! {
+            _ = self.stop.cancelled() => Ok(()),
+            job = jobs.join_next() => match job {
+                Some(Ok(r)) => r,
+                Some(Err(e)) => Err(e.into()),
+                None => Ok(()),
+            }
+        };
+        self.stop.cancel();
+        jobs.shutdown().await;
+        let _reload = self.reload_lock.lock().await;
+        let _guard = self.changes.lock().await;
+        self.cleanup().await?;
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::timeout;
+    #[tokio::test]
+    async fn slow_tls_feed_does_not_hold_reload_lock() -> Result<()> {
+        let path = PathBuf::from("config/config.toml");
+        let fw = Arc::new(MemoryBlocklist::default());
+        let app = App::start(path.clone(), fw.clone()).await?;
+        let stalled = TcpListener::bind("127.0.0.1:0").await?;
+        let mut previous = RuntimeState::load(path, fw, app.dry.clone(), None).await?;
+        let feeds = &mut previous.config.external_blocklists;
+        feeds.enabled = true;
+        feeds.sources = vec![format!("https://{}/", stalled.local_addr()?)];
+        app.state.store(Arc::new(previous));
+        let worker = app.clone();
+        let task = tokio::spawn(async move { worker.refresh_feeds().await });
+        let (connection, _) = timeout(Duration::from_secs(2), stalled.accept()).await??;
+        timeout(Duration::from_secs(1), app.reload()).await??;
+        assert!(!app.state.load().config.external_blocklists.enabled);
+        drop(connection);
+        assert!(task.await?.is_err());
+        Ok(())
+    }
+}

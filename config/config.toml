@@ -1,0 +1,80 @@
+listen_addr = "0.0.0.0:25565"
+admin_socket = "/run/mc-proxy/mc-proxy.sock"
+dry_run = false
+strict_hostname = true
+drop_legacy_ping = true
+allowlist_cidrs = ["127.0.0.1/32", "192.168.0.0/16", "10.10.0.0/24"]
+metrics_addr = "127.0.0.1:9090" # Optional Prometheus endpoint
+
+[external_blocklists]
+enabled = false
+refresh_interval_secs = 3600
+max_entries = 250000
+sources = [
+  "/etc/mc-proxy/feeds/local_blocklist.txt",
+  "https://example.com/minecraft-scanners-ipv4.txt",
+]
+
+[geoip]
+# country_db_path = "/etc/mc-proxy/geoip/GeoLite2-Country.mmdb"
+# asn_db_path = "/etc/mc-proxy/geoip/GeoLite2-ASN.mmdb"
+ban_ttl_secs = 3600
+country_mode = "disabled" # "disabled" | "allowlist" | "blocklist"
+countries = ["US", "CA"]
+asn_mode = "disabled"     # "disabled" | "allowlist" | "blocklist"
+asns = [14061, 16509]     # Example datacenter ASNs
+
+[limits]
+syn_per_3s = 10
+syn_burst = 15
+udp_packets_per_sec = 200
+udp_burst = 300
+handshake_timeout_ms = 2500
+post_handshake_timeout_ms = 2000
+backend_connect_timeout_ms = 2000
+max_handshake_bytes = 512
+max_login_start_bytes = 256
+global_conn_per_sec = 150
+max_concurrent_handshakes_per_ip = 4
+max_ratelimit_entries = 65536
+max_udp_sessions = 4096
+max_udp_sessions_per_ip = 4
+udp_session_timeout_secs = 30
+status_per_10s = 5
+status_burst = 8
+login_per_60s = 3
+login_burst = 5
+username_login_per_60s = 5
+username_login_burst = 8
+
+[default_backend] # Optional; used only if strict_hostname = false
+target = "10.10.0.2:25566"
+proxy_protocol = true
+# allowed_protocol_range = [763, 770] # Optional [min, max]
+
+[routes."mc.example.com"]
+target = "10.10.0.2:25566"
+proxy_protocol = true
+allowed_protocol_range = [763, 770]
+
+[routes."modded.example.com"]
+target = "10.10.0.3:25567"
+proxy_protocol = true
+allowed_protocol_range = [763, 770]
+
+# Optional UDP routes for Geyser/Bedrock and Voice Chat mods
+[[udp_routes]]
+name = "bedrock-geyser"
+listen_addr = "0.0.0.0:19132"
+target = "10.10.0.2:19132"
+proxy_protocol = true
+require_active_tcp = false
+validate_raknet_magic = true
+
+[[udp_routes]]
+name = "simple-voice-chat"
+listen_addr = "0.0.0.0:24454"
+target = "10.10.0.2:24454"
+proxy_protocol = false
+require_active_tcp = true
+validate_raknet_magic = false

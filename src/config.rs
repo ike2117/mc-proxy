@@ -1,0 +1,220 @@
+use crate::{feeds::Feeds, geoip::Policy, mc_protocol::normalize};
+use anyhow::{ensure, Result};
+use ipnet::Ipv4Net;
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    net::SocketAddrV4,
+    path::{Path, PathBuf},
+};
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub listen_addr: SocketAddrV4,
+    #[serde(default = "socket")]
+    pub admin_socket: PathBuf,
+    pub metrics_addr: Option<SocketAddrV4>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default = "yes")]
+    pub strict_hostname: bool,
+    #[serde(default = "yes")]
+    pub drop_legacy_ping: bool,
+    #[serde(default)]
+    pub allowlist_cidrs: Vec<Ipv4Net>,
+    #[serde(default)]
+    pub routes: HashMap<String, Backend>,
+    pub default_backend: Option<Backend>,
+    #[serde(default)]
+    pub udp_routes: Vec<Udp>,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub geoip: Policy,
+    #[serde(default)]
+    pub external_blocklists: Feeds,
+}
+pub fn socket() -> PathBuf {
+    "/run/mc-proxy/mc-proxy.sock".into()
+}
+fn yes() -> bool {
+    true
+}
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Backend {
+    pub target: SocketAddrV4,
+    #[serde(default)]
+    pub proxy_protocol: bool,
+    pub allowed_protocol_range: Option<[i32; 2]>,
+}
+#[derive(Deserialize, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Udp {
+    pub name: String,
+    pub listen_addr: SocketAddrV4,
+    pub target: SocketAddrV4,
+    #[serde(default)]
+    pub proxy_protocol: bool,
+    #[serde(default)]
+    pub proxy_protocol_per_packet: bool,
+    pub require_active_tcp: bool,
+    #[serde(default)]
+    pub validate_raknet_magic: bool,
+}
+impl Config {
+    pub fn read(path: &Path) -> Result<Self> {
+        let mut c: Self = toml::from_str(&std::fs::read_to_string(path)?)?;
+        c.limits.validate()?;
+        c.geoip.validate()?;
+        c.external_blocklists.validate()?;
+        ensure!(
+            c.listen_addr.port() > 0 && !c.admin_socket.as_os_str().is_empty(),
+            "invalid listener"
+        );
+        ensure!(
+            c.metrics_addr
+                .is_none_or(|a| a.ip().is_loopback() && a.port() != 0),
+            "metrics must be local"
+        );
+        ensure!(
+            c.allowlist_cidrs.len() <= 65536 && c.udp_routes.len() <= 64,
+            "too many entries"
+        );
+        ensure!(
+            !c.routes.is_empty() || (!c.strict_hostname && c.default_backend.is_some()),
+            "missing TCP route"
+        );
+        for (key, b) in std::mem::take(&mut c.routes) {
+            let host = normalize(&key);
+            ensure!(
+                !host.is_empty() && !key.contains('\0') && c.routes.insert(host, b).is_none(),
+                "invalid or duplicate host"
+            );
+        }
+        for b in c.routes.values().chain(&c.default_backend) {
+            ensure!(
+                b.target.port() != 0 && b.allowed_protocol_range.is_none_or(|[lo, hi]| lo <= hi),
+                "invalid backend"
+            );
+        }
+        for (i, u) in c.udp_routes.iter().enumerate() {
+            ensure!(
+                u.target.port() != 0
+                    && u.listen_addr.port() != 0
+                    && (!u.proxy_protocol_per_packet || u.proxy_protocol),
+                "invalid UDP route"
+            );
+            ensure!(
+                !c.udp_routes[..i]
+                    .iter()
+                    .any(|v| v.listen_addr == u.listen_addr),
+                "duplicate UDP bind"
+            );
+        }
+        Ok(c)
+    }
+    pub fn same_listeners(&self, b: &Self) -> bool {
+        self.listen_addr == b.listen_addr
+            && self.admin_socket == b.admin_socket
+            && self.metrics_addr == b.metrics_addr
+            && self
+                .udp_routes
+                .iter()
+                .map(|u| u.listen_addr)
+                .eq(b.udp_routes.iter().map(|u| u.listen_addr))
+    }
+}
+#[derive(Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    pub syn_per_3s: usize,
+    pub syn_burst: usize,
+    pub udp_packets_per_sec: usize,
+    pub udp_burst: usize,
+    pub handshake_timeout_ms: usize,
+    pub post_handshake_timeout_ms: usize,
+    pub backend_connect_timeout_ms: usize,
+    pub max_handshake_bytes: usize,
+    pub max_login_start_bytes: usize,
+    pub global_conn_per_sec: usize,
+    pub max_concurrent_handshakes_per_ip: usize,
+    pub max_ratelimit_entries: usize,
+    pub max_udp_sessions: usize,
+    pub max_udp_sessions_per_ip: usize,
+    pub udp_session_timeout_secs: usize,
+    pub status_per_10s: usize,
+    pub status_burst: usize,
+    pub login_per_60s: usize,
+    pub login_burst: usize,
+    pub username_login_per_60s: usize,
+    pub username_login_burst: usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            syn_per_3s: 10,
+            syn_burst: 15,
+            udp_packets_per_sec: 200,
+            udp_burst: 300,
+            handshake_timeout_ms: 2500,
+            post_handshake_timeout_ms: 2000,
+            backend_connect_timeout_ms: 2000,
+            max_handshake_bytes: 512,
+            max_login_start_bytes: 256,
+            global_conn_per_sec: 150,
+            max_concurrent_handshakes_per_ip: 4,
+            max_ratelimit_entries: 65536,
+            max_udp_sessions: 4096,
+            max_udp_sessions_per_ip: 4,
+            udp_session_timeout_secs: 30,
+            status_per_10s: 5,
+            status_burst: 8,
+            login_per_60s: 3,
+            login_burst: 5,
+            username_login_per_60s: 5,
+            username_login_burst: 8,
+        }
+    }
+}
+impl Limits {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            [
+                self.syn_per_3s,
+                self.syn_burst,
+                self.udp_packets_per_sec,
+                self.udp_burst,
+                self.handshake_timeout_ms,
+                self.post_handshake_timeout_ms,
+                self.backend_connect_timeout_ms,
+                self.max_handshake_bytes,
+                self.max_login_start_bytes,
+                self.global_conn_per_sec,
+                self.max_concurrent_handshakes_per_ip,
+                self.max_ratelimit_entries,
+                self.max_udp_sessions,
+                self.max_udp_sessions_per_ip,
+                self.udp_session_timeout_secs,
+                self.status_per_10s,
+                self.status_burst,
+                self.login_per_60s,
+                self.login_burst,
+                self.username_login_per_60s,
+                self.username_login_burst,
+            ]
+            .into_iter()
+            .all(|v| (1..=86400000).contains(&v)),
+            "invalid limit"
+        );
+        ensure!(
+            self.max_handshake_bytes <= 512
+                && self.max_login_start_bytes <= 256
+                && self.max_ratelimit_entries <= 65536
+                && self.max_udp_sessions <= 65536,
+            "limit exceeds fixed capacity"
+        );
+        Ok(())
+    }
+}
