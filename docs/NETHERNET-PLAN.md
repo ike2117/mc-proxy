@@ -1,0 +1,375 @@
+# NETHERNET-PLAN.md — NetherNet Support Design for `mc-proxy`
+
+> **Status:** Design & Planning Only (no implementation changes made).
+> **Target Repository:** `mc-proxy` (Rust/`tokio` IPv4 stealth L4/L7 reverse proxy, branch `t3/review-handoff`).
+> **Engineering Constraints:** Preserve [docs/HANDOFF.md](HANDOFF.md) Power of 10 rules (no `unsafe`, no recursion, fixed stack buffers on the hot path, bounded maps, ≤60-line functions, zero-warning `clippy`, static `musl` distroless `FROM scratch` image with no OpenSSL).
+
+---
+
+## Fact vs. Assumption Separation
+
+Every technical claim below is categorized into **Verified Facts** (directly confirmed in primary source code, RFCs, or official docs cited in [References](#references)) vs. **Assumptions & Unverified Details** (areas where primary source could not be inspected directly, notably closed-source Mojang binaries).
+
+### Verified Facts (Primary Sources)
+* **Bedrock 26.60 dropped RakNet client connections** (Oct 27, 2026); Mojang rolled out NetherNet HTTP signaling starting in 26.40 ([GeyserMC Blog](https://geysermc.org/blog/preparing-for-nethernet), [Open Collaboration](https://opencollaboration.dev/articles/nethernet)).
+* **Geyser removed RakNet-only transport** in [Geyser PR #6843](https://github.com/GeyserMC/Geyser/pull/6843) (`bedrock.transport` only accepts `nethernet` or `both`; `raknet` is migrated to `nethernet` on startup; `advanced.bedrock.use-haproxy-protocol` was removed in favor of `haproxy-protocol-whitelisted-ips`).
+* **NetherNet HTTP signaling uses Full ICE (no trickle ICE)** over two HTTP/1.1 endpoints: `GET /v1/join` (capability check + JSON MOTD) and `POST /v1/join/{networkId}` (`Content-Type: application/sdp` offer → `200 OK` `application/sdp` answer), with HTTP/1.1 keep-alive allowed between them ([Mojang Onboarding Guide §4](https://github.com/Mojang/bedrock-protocol-docs/blob/main/additional_docs/NetherNetOnboardingGuide.md), [`NetherNetHTTPServerSignaling.java`](https://github.com/CloudburstMC/Network/blob/develop/transport-nethernet/src/main/java/org/cloudburstmc/netty/channel/nethernet/signaling/NetherNetHTTPServerSignaling.java)).
+* **Retail clients probe HTTPS first and fall back to plaintext HTTP on the same TCP port** when the peer rejects TLS without speaking TLS ([`NetherNetHTTPClientSignaling.java`](https://github.com/CloudburstMC/Network/blob/develop/transport-nethernet/src/main/java/org/cloudburstmc/netty/channel/nethernet/signaling/NetherNetHTTPClientSignaling.java), [`TlsRejectingHandler.java`](https://github.com/CloudburstMC/Network/blob/develop/transport-nethernet/src/main/java/org/cloudburstmc/netty/util/http/TlsRejectingHandler.java)).
+* **`a=identity` signs only `a=fingerprint` attributes**, NOT `a=candidate` lines ([Mojang Onboarding Guide §5.1–§5.2](https://github.com/Mojang/bedrock-protocol-docs/blob/main/additional_docs/NetherNetOnboardingGuide.md)). Over HTTPS with a valid CA cert, players see no trust prompt; over plain HTTP, the client applies Trust On First Use (TOFU) pinned to the operator's EC P-384 key (`identity.pem`).
+* **Geyser's signaling listener reads HAProxy PROXY protocol (v1 or v2) *before* TLS** via [`OptionalProxyProtocol.java`](https://github.com/CloudburstMC/Network/blob/develop/transport-nethernet/src/main/java/org/cloudburstmc/netty/channel/nethernet/signaling/OptionalProxyProtocol.java) when the proxy IP is in `haproxy-protocol-whitelisted-ips`. It accepts `X-Forwarded-For` from `signaling-trusted-proxies` (taking the rightmost untrusted IP). PPv2 takes precedence over `X-Forwarded-For`.
+* **Geyser multiplexes all WebRTC players onto ONE fixed UDP port** via `libdatachannel` + `libjuice` (`bedrock.webrtc-port`, `0` = same port as `bedrock.port`; must differ when `transport: both` because RakNet owns UDP `port`) ([`NetherNetServer.java`](https://github.com/GeyserMC/Geyser/blob/master/core/src/main/java/org/geysermc/geyser/network/bedrock/nethernet/NetherNetServer.java), [Open Collaboration](https://opencollaboration.dev/articles/nethernet)).
+* **Exact `webrtc-proxy-protocol-relays` wire framing** (verified in [`opencollab-incubator/libjuice/src/mux_proxy.c`](https://github.com/opencollab-incubator/libjuice/blob/master/src/mux_proxy.c) and [`src/conn_mux.c`](https://github.com/opencollab-incubator/libjuice/blob/master/src/conn_mux.c)):
+  * Expects **PROXY protocol v2 (`0x21`)** with `AF_INET + DGRAM` (`0x12`, 28 bytes) or `AF_INET6 + DGRAM` (`0x22`, 52 bytes) from listed relay IPs/CIDRs.
+  * **Supports BOTH per-packet AND first-packet PPv2** (`read_header` strips a header if present; if absent on an existing relay-port flow, reuses the cached client mapping).
+  * **Requires one relay source port per client** (`"a relay must use one source port per client"`); replies from Geyser go back as **raw UDP (no PPv2 header)** to that exact relay source port once a STUN Binding Request authenticates.
+  * Tracks flows with `FLOW_TIMEOUT = 120_000 ms` (120 s), `CLAIM_TIMEOUT = 30_000 ms` (30 s), `MAX_FLOWS = 16_384`, `MAX_CLAIMS = 4_096`. Drops all direct non-relay datagrams except STUN responses to its own lookups.
+* **When `webrtc-proxy-protocol-relays` is set on Geyser:** STUN discovery is automatically disabled, TURN servers are refused, and [`SdpUtil.withRelayedCandidates()`](https://github.com/CloudburstMC/Network/blob/develop/transport-nethernet/src/main/java/org/cloudburstmc/netty/util/nethernet/SdpUtil.java) strips all backend host candidates and announces **only** `bedrock.signaling.advertise-addresses` as `srflx` candidates with `raddr 0.0.0.0 rport 0` (zero backend IP disclosure).
+* **Geyser `nxs` signaling** embeds an AES-256-GCM stateless admission ticket in the ICE `ufrag`: STUN `USERNAME` = `NXS1<keyId><unpaddedBase64>:<clientUfrag>` ([`wire-reference.md`](https://github.com/CloudburstMC/Network/blob/develop/docs/external-signaling/wire-reference.md)).
+* **`mc-proxy` currently binds only ONE TCP listener** (`listen_addr` in [`src/config.rs`](../src/config.rs), [`src/lib.rs`](../src/lib.rs)) and installs `nftables` TCP rules only for that port ([`src/blocklist/nftables.rs`](../src/blocklist/nftables.rs)), which is why TCP to `19132` is refused today.
+* **`mc-proxy`'s `src/udp_proxy.rs` and `src/ppv2.rs` are already wire-compatible with `libjuice`'s `webrtc-proxy-protocol-relays`:** one connected ephemeral backend `UdpSocket` per `(peer, dst)`, 28-byte IPv4 PPv2 `DGRAM` (`0x12`), configurable `proxy_protocol_per_packet`, and raw UDP reply forwarding via `IP_PKTINFO`.
+
+### Assumptions & Unverified Details
+* **Native Bedrock Dedicated Server (BDS) internals are closed-source:** BDS behavior below is derived from Mojang's public onboarding guide, Open Collaboration's technical blog (which explicitly notes BDS uses Google libwebrtc and allocates one UDP port per player), and `server.properties` documentation (`transport=nethernet`, `server-port`, `server-udp-ports`). Whether future BDS builds add UDP multiplexing, `advertise-addresses`, or PPv2 is unknown (assumed **not** supported today).
+* **Exact retail client HTTPS-probe timeout/retry timing** when a signaling proxy silently drops vs. sends TCP RST on a TLS ClientHello is inferred from `NetherNetHTTPClientSignaling.java` (`SSLException` triggers immediate HTTP fallback; TCP silence/timeout fails the join). Needs live validation with a 26.60+ retail client during Phase 1 testing.
+* **DTLS 1.2 vs. DTLS 1.3 record headers in retail Bedrock clients:** `libdatachannel` uses DTLS 1.2 (record content types `20..=23` in RFC 6347); RFC 7983 demux range `20..=63` covers both DTLS 1.2 and DTLS 1.3 unified headers (RFC 9147). Assumed retail Bedrock stays strictly inside RFC 7983 `0..=3` (STUN) and `20..=63` (DTLS).
+* **Exact `libdatachannel` runtime datagram size under NetherNet gameplay:** `libdatachannel` honors RFC 8261 path MTU (`DEFAULT_MTU` 1280 bytes minus IP/UDP overhead, configurable via `Configuration::mtu`). Assumed all NetherNet UDP datagrams fit comfortably inside `mc-proxy`'s existing `[u8; 2048]` buffer and WireGuard `MTU = 1420` even with a 28-byte per-packet PPv2 header (`1420 - 20 - 8 - 28 = 1364` bytes max UDP payload without fragmentation). Must be verified with chunk-heavy gameplay tests.
+
+---
+
+## 1. How a NetherNet Connection Works End to End
+
+### 1.1 End-to-End Protocol Flow (Geyser Behind `mc-proxy`)
+
+```mermaid
+sequenceDiagram
+    participant C as Bedrock Client (26.60+)
+    participant P as mc-proxy (Edge / WG 10.10.0.1)
+    participant G as Geyser (Backend / WG 10.10.0.2)
+
+    Note over C,G: Phase 1 — Signaling Discovery & MOTD (TCP 19132)
+    C->>P: TCP SYN/ACK + HTTPS probe (or HTTP) GET /v1/join
+    P->>P: Tier 1 nftables + Tier 2 GeoIP / rate / HTTP or SNI check
+    P->>G: [WG] PPv2 STREAM (0x11) + exact buffered bytes
+    G-->>P: 200 OK application/json (MOTD, protocol, players)
+    P-->>C: 200 OK (same TCP keep-alive stream)
+
+    Note over C,G: Phase 2 — Full-ICE SDP Offer/Answer (TCP 19132)
+    C->>C: Gather all ICE candidates, sign a=fingerprint with Xbox cpk -> a=identity
+    C->>P: POST /v1/join/{networkId} (application/sdp, <= 8 KiB)
+    P->>G: [WG] Forwarded on same or new PPv2 TCP stream
+    G->>G: Verify a=identity JWT, create ICE/DTLS peer, SdpUtil.withRelayedCandidates(proxy_ip:udp_port), sign server a=identity
+    G-->>P: 200 OK application/sdp (SDP answer naming mc-proxy UDP endpoint)
+    P-->>C: 200 OK (SDP answer; mc-proxy records IP / optional ufrag grant)
+
+    Note over C,G: Phase 3 — ICE Connectivity Checks (UDP 19132 or webrtc-port)
+    C->>P: STUN Binding Request (0x0001, cookie 0x2112A442, USERNAME=srv:cli, HMAC-SHA1)
+    P->>P: Tier 1 nftables + GeoIP + STUN validation + optional signaling/ufrag gate
+    P->>G: [WG, 1 ephemeral port/client] PPv2 DGRAM (0x12, 28B) + STUN Binding Request
+    G->>G: libjuice mux_proxy_receive() strips PPv2, verifies HMAC, commits relay route
+    G-->>P: [WG] Raw UDP STUN Binding Success (0x0101, NO PPv2) -> relay ephemeral port
+    P-->>C: Raw UDP STUN Binding Success (via IP_PKTINFO)
+
+    Note over C,G: Phase 4 — DTLS + SCTP DataChannels (Same UDP 5-Tuple, RFC 7983)
+    C->>P: DTLS ClientHello (first byte 22) -> DTLS Finished -> SCTP (port 5000)
+    P->>G: [WG] PPv2 DGRAM (per-packet) + DTLS/SCTP datagrams
+    G-->>P: [WG] Raw UDP DTLS/SCTP datagrams (Reliable & Unreliable DataChannels)
+    P-->>C: Raw UDP DTLS/SCTP datagrams (Bedrock game batches)
+```
+
+Key protocol properties:
+1. **Signaling is short-lived HTTP(S) over TCP**; once the `200 OK` SDP answer returns, the TCP connection is no longer needed for gameplay.
+2. **Media runs on UDP over the negotiated ICE pair** using **STUN** (RFC 5389/8489) for connectivity & RFC 7675 consent freshness, **DTLS** (RFC 6347/9147) for encryption & fingerprint verification, and **SCTP** (RFC 8261/8831) for `ReliableDataChannel` and `UnreliableDataChannel`.
+3. **No RakNet framing, no Bedrock app-layer encryption:** `NetherNetChannelInitialiser.java` confirms there is no `0xFE` RakNet frame ID and Bedrock's own encryption is omitted because DTLS encrypts the SCTP association.
+4. **Max signaling payload:** Geyser enforces `HttpObjectAggregator(8 * 1024)` (8 KiB) on incoming HTTP requests; SDP offers/answers are typically 1.5–4 KiB.
+
+### 1.2 Geyser Backends vs. Native Bedrock Dedicated Server (BDS)
+
+| Dimension | Geyser (`CloudburstMC/Network` + `libdatachannel`) | Native Bedrock Dedicated Server (BDS) |
+| --- | --- | --- |
+| **TCP Signaling Port** | `bedrock.port` (default `19132`) or `-DgeyserSignalingPort` | `server-port` (default `19132`) when `transport=nethernet` |
+| **UDP Media Architecture** | **Single muxed UDP port** (`bedrock.webrtc-port`, `0` = `port`) via `libjuice` | **One UDP port per concurrent player** (Google libwebrtc; bounded by `server-udp-ports` range, e.g., `49152-49200`, or OS ephemeral) |
+| **Advertise Proxy Endpoint** | Native: `bedrock.signaling.advertise-addresses` (with `raddr 0.0.0.0 rport 0` when relayed) | **Not supported** natively (BDS advertises its own host/STUN candidates unless a front rewrites the SDP answer) |
+| **Signaling Real-IP Forwarding** | Native: PPv2 (`haproxy-protocol-whitelisted-ips`) or `X-Forwarded-For` (`signaling-trusted-proxies`) | **Not supported** |
+| **UDP Media Real-IP Forwarding** | Native: PPv2 v2 (`webrtc-proxy-protocol-relays`) or fallback `prefer-signaling-proxy-address` | **Not supported** |
+| **Proxy Compatibility** | **First-class fit** for non-terminating L4/L7 reverse proxy (`mc-proxy`) | **Poor fit** for single-port UDP relay; requires UDP port-range proxying + L7 SDP candidate rewriting (or full WebRTC termination), and still loses real client IP at BDS |
+
+**Conclusion:** `mc-proxy` NetherNet support should **target Geyser (and other `CloudburstMC/Network`-based servers such as WaterdogPE / PowerNukkitX) first**. Native BDS is explicitly out of scope for Phases 1–3 (see [Phase 4](#51-phased-delivery-plan)).
+
+### 1.3 Signaling Modes: What `mc-proxy` Can and Cannot Front
+
+| Geyser `signaling.mode` | Can `mc-proxy` front TCP Signaling? | Can `mc-proxy` front UDP Media? | Anti-Abuse & Routing Implications |
+| --- | --- | --- | --- |
+| **`builtin`** (default) | **Yes** (TCP `19132` or custom port) | **Yes** (UDP `19132` or `webrtc-port`) | Full protection: Tier 1 `nftables` + GeoIP/ASN bans + HTTP/SNI validation + signaling-gated UDP & optional ICE `ufrag` correlation. Requires `advertise-addresses` + `webrtc-proxy-protocol-relays` on Geyser. |
+| **`nxs`** (External, e.g., Warden) | **No** (clients talk directly to NXS provider; Geyser initiates *outbound* HTTPS/WS heartbeats to provider) | **Yes** (media-only) | `mc-proxy` cannot inspect signaling or gate UDP on prior TCP signaling. Geyser **requires** `advertise-addresses` naming `mc-proxy` when `webrtc-proxy-protocol-relays` is set (otherwise Geyser refuses to start NXS). `mc-proxy` still enforces `nftables`, GeoIP/ASN drops, UDP rate limits, and STUN/`NXS1` validation; Geyser's `libjuice` verifies the encrypted NXS ticket locally. |
+| **`hybrid`** (`builtin` + `nxs`) | **Partial** (only direct-domain/IP clients hit `mc-proxy`; NXS clients bypass it) | **Yes** (both modes share Geyser's single relayed UDP port) | **Do not enable signaling-gated UDP** on a `hybrid` backend or NXS-signaled players will be dropped at the UDP gate. Use STUN validation + `nftables` + GeoIP/ASN on UDP instead. |
+| **LAN Discovery (UDP `7551`) / Xbox Live** | **No** | **No** | Out of scope (LAN broadcast / Microsoft cloud signaling). |
+
+---
+
+## 2. Design Options & Recommendation
+
+### 2.1 Candidate Architectures
+
+#### Option A (Recommended): Non-Terminating Split-Plane Proxy (Protocol-Aware TCP Signaling + Hardened UDP Media Relay)
+`mc-proxy` stays true to its Java design: **never terminate or decrypt WebRTC (DTLS/SCTP)**. It adds a dedicated TCP signaling proxy plane (`src/signaling.rs`) paired with an upgraded, STUN-aware UDP media relay (`src/udp_proxy.rs` + `src/stun.rs`):
+* **Signaling plane (TCP):** Enforces Tier 1 `nftables` (with silent-drop FIN/RST suppression), GeoIP/ASN bans, per-IP connection/rate limits, and bounded first-flight inspection (HTTP request-line/`Host` validation OR TLS ClientHello/SNI passthrough), prepends 28-byte IPv4 PPv2 `STREAM` (`0x11`), replays buffered bytes verbatim, and pipes bidirectionally to Geyser.
+  * *Sub-option A1 (Phase 1–2 baseline — TLS Passthrough):* Geyser owns the TLS certificate (`bedrock.signaling.builtin.https`) and reads PPv2 before TLS (`OptionalProxyProtocol`). Zero TLS cert management in `mc-proxy`.
+  * *Sub-option A2 (Phase 3 optional upgrade — Edge TLS Termination):* `mc-proxy` optionally terminates TLS via `tokio-rustls` (static `musl` compatible, cert reloaded on `SIGHUP`) and forwards plaintext HTTP + PPv2 + `X-Forwarded-Proto: https` over WireGuard, unlocking full HTTP L7 & ICE `ufrag` inspection even under HTTPS.
+* **Media plane (UDP):** Reuses `src/udp_proxy.rs` (one connected ephemeral socket per client `(peer, dst)`), validates first-packet STUN Binding Requests (`src/stun.rs`), optionally gates new sessions on a recent signaling grant (IP or exact `server_ufrag:client_ufrag`), and prepends 28-byte IPv4 PPv2 `DGRAM` (`0x12`) **per packet** (`proxy_protocol_per_packet = true`) to Geyser's `webrtc-proxy-protocol-relays`.
+
+#### Option B: External Reverse Proxy (Caddy/nginx) for Signaling + `mc-proxy` for UDP Media Only
+* **Pros:** Automatic ACME/Let's Encrypt TLS via Caddy (already documented in Geyser's [HTTPS guide](https://github.com/GeyserMC/GeyserWebsite/blob/master/wiki/geyser/nethernet-https.mdx)); minimal changes to `mc-proxy` (only STUN validation on `udp_proxy.rs`).
+* **Cons:** Breaks single-container stealth architecture; Caddy/nginx cannot insert scanner IPs into `mc-proxy`'s `nftables` `banned_v4` set, cannot suppress FIN/RST, does not share GeoIP/ASN/external-blocklist policy cleanly, and cannot coordinate signaling-gated UDP admission or `ufrag` correlation. (Still viable as an *optional* deployment composition if a user wants Caddy strictly for ACME cert renewal in front of `mc-proxy`.)
+
+#### Option C: Full WebRTC Termination in `mc-proxy` (`str0m` / `webrtc-rs`)
+* **Pros:** Could inspect Bedrock `Login` packets inside DataChannels, multiplex multiple backends by hostname on one UDP port, and front native BDS.
+* **Cons:** Massive complexity and blast radius. Requires managing persistent EC P-384 operator keys (`identity.pem`), signing/verifying `a=identity` JWS/JWTs, terminating DTLS+SCTP and re-originating WebRTC/RakNet to backends (doubling crypto/buffer overhead), pulling large crates (`str0m` 0.26 / `webrtc` 0.17) that conflict with Power of 10 bounded-hot-path simplicity, and **breaks Geyser's DTLS-fingerprint-to-Xbox-token identity binding** unless `validate-bedrock-login: false` (which disables Floodgate and is insecure). **Rejected.**
+
+#### Option D: Built-in NXS Signaling Provider
+* Turns `mc-proxy` into a Warden-style external signaling service (machine P-384 registration, proof-of-work, heartbeats, admission key rotation, outcome batches). **Out of scope** — `mc-proxy` should remain a reverse proxy that can front Geyser's UDP media in `nxs` mode without implementing NXS itself.
+
+### 2.2 Recommendation Summary
+**Adopt Option A (A1 in Phases 1–2, optional A2 in Phase 3).** It preserves `mc-proxy`'s zero-decryption philosophy, reuses ~95% of `src/udp_proxy.rs` and 100% of `src/ppv2.rs`, requires zero new crates for Phase 1–2, and gives Geyser verified real player IPs on both signaling and media planes.
+
+---
+
+### 2.3 Deep-Dive Technical Details (Option A)
+
+#### Exact UDP PPv2 Framing: Per-Packet vs. First-Packet
+Verified directly in [`opencollab-incubator/libjuice/src/mux_proxy.c`](https://github.com/opencollab-incubator/libjuice/blob/master/src/mux_proxy.c):
+* `read_header()` accepts 28-byte IPv4 PPv2 `DGRAM` (`0x21`, `0x12`, len `12`) — **byte-for-byte identical** to [`src/ppv2.rs`](../src/ppv2.rs).
+* `mux_proxy_receive()` allows a relay to omit PPv2 after the first datagram of a flow (`proxy_protocol_per_packet = false`) **and** cleanly strips PPv2 if sent on every datagram (`proxy_protocol_per_packet = true`).
+* **Recommendation: use `proxy_protocol_per_packet = true` for NetherNet UDP routes.**
+  * *Why:* UDP is unreliable. If packet #1 (carrying the only PPv2 header under `per_packet = false`) is dropped in transit — or if Geyser restarts or expires the flow (`CLAIM_TIMEOUT = 30s`, `FLOW_TIMEOUT = 120s`) while `mc-proxy` keeps the session open — `libjuice` drops **all** subsequent headerless datagrams on that relay port (`if (!flow) return is_stun_response(...) ? 0 : -1;`) until `mc-proxy` times out the session.
+  * *MTU impact:* Over WireGuard (`MTU = 1420`), 20B IPv4 + 8B UDP + 28B PPv2 leaves `1364` bytes of WebRTC payload per packet. Because `libdatachannel` targets a conservative DTLS/SCTP MTU (~1280B IPv6 minimum, <1240B UDP payload), 28B per-packet PPv2 causes zero fragmentation on WireGuard while eliminating the first-packet loss failure mode.
+  * *Outbound replies:* `libjuice/src/conn_mux.c` routes replies via `mux_proxy_route()` as **raw UDP without PPv2** back to `mc-proxy`'s ephemeral relay socket — matching `src/udp_proxy.rs::Session::reply()` with zero changes.
+  * *Session timeout:* Set NetherNet UDP idle timeout to **90–120 seconds** (matching `libjuice`'s `FLOW_TIMEOUT = 120s`), avoiding premature ephemeral-port teardown/re-allocation while a live `libjuice` agent still holds the old relay port.
+
+#### ICE Candidate Advertisement, Rewriting & NAT
+* **Geyser configuration (no SDP rewriting needed in `mc-proxy`):**
+  ```yaml
+  bedrock:
+    address: 0.0.0.0
+    port: 19132
+    webrtc-port: 0           # or 19133 when transport: both
+    transport: nethernet     # or both
+    signaling:
+      mode: builtin          # or nxs / hybrid
+      advertise-addresses:
+        - "203.0.113.10:19132" # mc-proxy public IP:UDP-port (use IP literal to avoid startup DNS failure)
+  advanced:
+    bedrock:
+      haproxy-protocol-whitelisted-ips:
+        - "10.10.0.1"        # mc-proxy WireGuard IP (TCP signaling + RakNet if both)
+      webrtc-proxy-protocol-relays:
+        - "10.10.0.1"        # mc-proxy WireGuard IP (WebRTC UDP media)
+      prefer-signaling-proxy-address: false
+  ```
+* **Zero backend IP leakage:** Verified in `NetherNetServer.java` and `SdpUtil.withRelayedCandidates()` — when `webrtc-proxy-protocol-relays` is non-empty, Geyser disables STUN discovery, refuses TURN servers, strips all host/WireGuard ICE candidates, and advertises only `advertise-addresses` with `raddr 0.0.0.0 rport 0`.
+* **Why `webrtc-proxy-protocol-relays` beats `prefer-signaling-proxy-address`:** `prefer-signaling-proxy-address: true` only works with `builtin` signaling (not `nxs`), and leaves Geyser's ICE layer seeing all players at `10.10.0.1`. Geyser PR #6843 explicitly recommends `webrtc-proxy-protocol-relays` whenever the relay speaks PPv2.
+* **NAT symmetry:** `mc-proxy` already uses `IP_PKTINFO` (`receive`/`respond` in `src/udp_proxy.rs`), guaranteeing replies leave from the exact public IP and port advertised in SDP — critical for clients behind restricted-cone or symmetric NATs.
+
+#### TLS on Signaling & Retail HTTPS-First Probe Gotcha
+* **CRITICAL GOTCHA (from `NetherNetHTTPClientSignaling.java` & `TlsRejectingHandler.java`):** Retail Bedrock clients always attempt **HTTPS first** on port `19132`, and fall back to **plaintext HTTP** only if the server rejects/closes the TLS ClientHello (causing `SSLException`).
+* Therefore, on a signaling route:
+  * **Passthrough mode (Phase 1–2):** Forward TLS ClientHellos (validated by record header + optional SNI) to Geyser. If Geyser has `builtin.https` configured, TLS succeeds with no TOFU prompt; if Geyser is plaintext-only, Geyser's `TlsRejectingHandler` closes the probe cleanly and the client immediately retries over HTTP.
+  * **Plaintext-only HTTP mode (`allow_tls_probe = true`):** If `mc-proxy` detects a valid TLS ClientHello (`0x16 0x03 0x01..=0x03`) on a plaintext-only signaling route, it MUST **close cleanly without banning** (never silent-drop + ban!), so the client receives immediate EOF/RST and falls back to HTTP.
+  * **Edge TLS Termination (Phase 3, `tokio-rustls`):** `mc-proxy` terminates TLS using PEM certs from disk (reloaded on `SIGHUP`), inspects HTTP + SDP in plaintext, and forwards HTTP + PPv2 (`0x11`) + `X-Forwarded-Proto: https` over WireGuard to plaintext Geyser.
+
+#### Anti-Abuse Inspection & Ban Matrix
+
+| Layer / Vector | What `mc-proxy` Can Inspect | Enforcement Action | Works in TLS Passthrough? | Works in `nxs` Mode? |
+| --- | --- | --- | --- | --- |
+| **L4 Kernel (`nftables`)** | `allowlist_v4`, `external_block_v4`, `banned_v4`, SYN/UDP meters, TCP FIN/RST suppression | Silent drop at kernel edge | Yes | UDP only |
+| **L7 TCP GeoIP/ASN** | Country & ASN MMDB lookup on accepted signaling TCP socket | Silent drop + **L4 ban** (`geoip.ban_ttl_secs`) | Yes | No |
+| **L7 TCP Connection/Rate Limits** | Global conn/s, per-IP concurrent handshakes, signaling request rate | Silent drop + **L4 ban** (sustained/rate abuse) | Yes | No |
+| **Signaling TLS ClientHello** | Record header (`0x16 0x03 0x01..0x03`), bounded length, **SNI** (`0x0000`) vs `allowed_hosts` | Non-TLS/non-HTTP garbage or bad SNI → silent drop + **L4 ban** | Yes (zero crypto) | No |
+| **Signaling HTTP Request** | Method+path strictly `GET /v1/join[?...]` or `POST /v1/join/<segment>`, `Host` header, `<= 8192 B`, slowloris timeout, `POST` body starts with `v=0` | Scanners (`/`, `/.env`, `CONNECT`), bad `Host`, oversize, stall → silent drop + **L4 ban** | Plaintext or Phase 3 Edge TLS | No |
+| **UDP GeoIP/ASN** | Country & ASN lookup on datagram source IP | Silent drop (**never auto-ban** on raw UDP) | Yes | Yes |
+| **UDP First-Packet STUN Validation** | RFC 5389/8489: `len >= 20`, `type == 0x0001` (Binding Request), `len == 20 + msg_len`, `msg_len % 4 == 0`, cookie `0x2112A442`, bounded TLV walk verifying `USERNAME` (`0x0006` containing `:`) + `MESSAGE-INTEGRITY` (`0x0008`, 20B); optional `NXS1` prefix | Drop garbage/reflection/RakNet **before** allocating backend UDP socket or task (no ban) | Yes | Yes |
+| **UDP Ongoing RFC 7983 Demux** | First byte in `0..=3` (STUN w/ cookie) or `20..=63` (DTLS 1.2/1.3) | Drop non-STUN/DTLS junk on active sessions (no ban) | Yes | Yes |
+| **UDP Gate Level 1: Recent Signaling IP** | Bounded LRU/TTL map populated when IP completes valid signaling TCP connect | Drop spoofed-IP STUN packets before opening backend socket (no ban) | Yes (`builtin` only) | **No** (disable for `nxs`/`hybrid`) |
+| **UDP Gate Level 2: ICE `ufrag` Correlation** | Extract `a=ice-ufrag:` from `POST` offer + `200 OK` answer; match STUN `USERNAME` (`<srv_ufrag>:<cli_ufrag>`) | Stops spoofed UDP even from a real player's IP or shared CGNAT; tolerates client IP changes between signaling and UDP | Plaintext or Phase 3 Edge TLS | **No** |
+| **Gameplay Username / Protocol Version** | Encrypted inside DTLS/SCTP | **Not inspectable** without WebRTC termination (handled by Geyser `a=identity` + Floodgate) | No | No |
+
+---
+
+## 3. Features, Config Changes, Affected Modules & Firewall Updates
+
+### 3.1 Proposed `config.toml` Schema Changes (`src/config.rs`)
+
+Keep `[[signaling_routes]]` (TCP) and `[[udp_routes]]` (UDP) as separate composable sections (linked optionally by route name) so `builtin`, `nxs`, `hybrid`, `transport: both` (RakNet + NetherNet), and Java voice chat all express cleanly without redundancy:
+
+```toml
+# New: NetherNet HTTP(S) signaling TCP routes
+[[signaling_routes]]
+name = "bedrock-signaling"
+listen_addr = "0.0.0.0:19132"
+target = "10.10.0.2:19132"
+proxy_protocol = true           # Inject 28-byte IPv4 PPv2 STREAM (0x11)
+mode = "passthrough"            # "passthrough" | "http" | "tls_terminate" (Phase 3)
+allow_tls_probe = true          # Close TLS ClientHello without banning in "http" mode
+strict_hostname = false         # Set true + allowed_hosts for domain-only deployments
+allowed_hosts = ["play.example.com"]
+correlate_ice_ufrag = false     # Phase 2: true when mode is "http" or "tls_terminate"
+# tls_cert_path = "/etc/mc-proxy/certs/fullchain.pem" # Phase 3
+# tls_key_path = "/etc/mc-proxy/certs/privkey.pem"    # Phase 3
+
+# Extended [[udp_routes]] (backwards-compatible with existing config)
+[[udp_routes]]
+name = "bedrock-nethernet"
+listen_addr = "0.0.0.0:19132"   # Same port as TCP signaling when Geyser webrtc-port = 0
+target = "10.10.0.2:19132"
+proxy_protocol = true
+proxy_protocol_per_packet = true # Recommended for libjuice mux_proxy.c resilience
+require_active_tcp = false
+validate_raknet_magic = false
+validate_stun = true            # New: RFC 5389/8489 Binding Request + USERNAME + INTEGRITY
+validate_nxs_prefix = false     # Optional: require "NXS1" in STUN USERNAME for nxs-only routes
+validate_dtls_mux = true        # Phase 2: RFC 7983 demux on established sessions
+require_signaling = "bedrock-signaling" # Phase 2: optional signaling IP / ufrag gate
+session_timeout_secs = 120      # Optional per-route override (aligns with libjuice FLOW_TIMEOUT)
+```
+
+New `[limits]` fields (with safe defaults & Power-of-10 fixed caps in `Limits::validate()`):
+* `signaling_timeout_ms = 3000` (first-flight HTTP/TLS header read timeout)
+* `max_signaling_bytes = 8192` (hard cap `<= 8192`, matching Geyser's `HttpObjectAggregator(8 * 1024)`)
+* `signaling_per_10s = 10`, `signaling_burst = 15` (per-IP signaling connection/request rate limit)
+* `signaling_grant_ttl_secs = 60` (TTL for signaling-to-UDP IP and `ufrag` admission grants)
+* `max_signaling_grants = 16384` (hard cap `<= 65536`)
+
+Validation additions in `Config::read()` and `Config::same_listeners()`:
+* Reject duplicate TCP binds across `listen_addr`, `metrics_addr`, and `signaling_routes[].listen_addr`.
+* Reject `udp_routes` setting both `require_active_tcp = true` and `require_signaling.is_some()`, or both `validate_raknet_magic = true` and `validate_stun = true`.
+* Verify `require_signaling` references a defined `signaling_routes[].name`.
+* Include `signaling_routes` bind addresses in `same_listeners()` (changing bind addresses requires restart; changing targets, `allowed_hosts`, `strict_hostname`, or policies hot-reloads cleanly on `SIGHUP`).
+
+### 3.2 Firewall Rule Changes (`src/blocklist/nftables.rs`)
+
+Currently `rules()` in [`src/blocklist/nftables.rs`](../src/blocklist/nftables.rs) builds a single TCP selector from `c.listen_addr`. Required changes:
+1. **Collect all TCP listeners:** `tcp_ports = [c.listen_addr] + c.signaling_routes.map(|r| r.listen_addr)`.
+2. **`input` chain:** Apply `allowlist_v4` (`accept`), `external_block_v4` (`drop`), `banned_v4` (`drop`), and `syn_flood_v4` meter rules to **every** port in `tcp_ports` (in addition to `udp_routes`).
+3. **`output` chain:** Apply `ip daddr @allowlist_v4 <tcp_out> accept` and `ip daddr @banned_v4 <tcp_out> tcp flags & (fin | rst) != 0 drop` to **every** port in `tcp_ports` so silent-drop FIN/RST suppression works identically on signaling TCP `19132` and Java TCP `25565`.
+4. **Host / cloud firewall:** Permit `19132/tcp` (signaling) and `19132/udp` (NetherNet media; plus `19133/udp` if running `transport: both`). Backend Geyser ports remain reachable **only** from `10.10.0.1` over `wg0`.
+
+### 3.3 Affected Modules & Code Reuse Map
+
+| Module | Change Level | Reuse / Responsibility |
+| --- | --- | --- |
+| [`src/ppv2.rs`](../src/ppv2.rs) | **None (100% reused)** | Already produces exact 28-byte IPv4 PPv2 `0x11` (signaling TCP) and `0x12` (WebRTC UDP) headers verified against Geyser & `libjuice`. |
+| [`src/bans.rs`](../src/bans.rs), [`src/feeds.rs`](../src/feeds.rs), [`src/geoip.rs`](../src/geoip.rs), [`src/blocklist/mod.rs`](../src/blocklist/mod.rs), [`src/blocklist/memory.rs`](../src/blocklist/memory.rs) | **None (100% reused)** | Batched kernel bans, external feeds, GeoIP/ASN policy, and `MemoryBlocklist` work unchanged for signaling TCP bans and UDP drops. |
+| [`src/mc_protocol.rs`](../src/mc_protocol.rs) | **None** | Remains strictly Java Edition VarInt/Handshake/Login parser. |
+| [`src/stun.rs`](../src/stun.rs) *(new)* | **New (~100 LOC)** | Zero-dependency, fixed-buffer RFC 5389/8489 STUN Binding Request validator, bounded TLV attribute walker (`USERNAME` `0x0006` + `MESSAGE-INTEGRITY` `0x0008`), `NXS1` check, RFC 7983 classifier. |
+| [`src/signaling.rs`](../src/signaling.rs) *(new)* | **New (~250–350 LOC)** | TCP signaling listener(s), accept loop with `EMFILE` backoff, `TCP_NODELAY`/keepalive, GeoIP/rate checks, TLS ClientHello/SNI or HTTP request validation (fixed `[u8; 8192]` buffer), PPv2 `0x11` write, verbatim replay, optional SDP `a=ice-ufrag` tap, ban-before-close silent drop. |
+| [`src/udp_proxy.rs`](../src/udp_proxy.rs) | **Small (~40 LOC)** | Reuse ~95% verbatim (`IP_PKTINFO`, `Quota`/`Permit`, 1 connected ephemeral socket per `(peer, dst)`, `proxy_protocol_per_packet`, hot-reload). Add `validate_stun` / `validate_nxs_prefix` / `validate_dtls_mux` / `require_signaling` checks and per-route idle TTL. |
+| [`src/ratelimit.rs`](../src/ratelimit.rs) | **Small (~60 LOC)** | Reuse `Bucket`, `take`, `Counts`, `Lease`. Add signaling rate-limit bucket(s) and bounded `SignalingGrants` LRU/TTL store (IP grants + optional `(ufrag_pair -> expiry)` grants). |
+| [`src/blocklist/nftables.rs`](../src/blocklist/nftables.rs) | **Small (~20 LOC)** | Loop `input` and `output` TCP rules over `listen_addr` + `signaling_routes`. |
+| [`src/config.rs`](../src/config.rs) | **Medium (~80 LOC)** | Add `Signaling` route struct, new `Udp` fields, `[limits]` additions, validation & `same_listeners()`. |
+| [`src/lib.rs`](../src/lib.rs), [`src/admin.rs`](../src/admin.rs), [`src/metrics.rs`](../src/metrics.rs) | **Small (~40 LOC)** | Bind & spawn signaling listeners in `App::serve()`, wire `SignalingGrants`, expose `active_signaling` and new drop reason metrics (`stun`, `signaling_gate`, `signaling_http`, `signaling_sni`). |
+
+---
+
+## 4. Explicit Answer: Do We Still Need RakNet in `mc-proxy`?
+
+### 4.1 Codebase Audit: What Is RakNet-Specific vs. Generic?
+
+A complete audit of `src/` shows that **almost nothing in `mc-proxy` is RakNet-specific** — over 95% of the UDP stack is generic and directly reusable for NetherNet:
+
+| File | Total LOC | RakNet-Specific Code | Reusable for NetherNet? |
+| --- | --- | --- | --- |
+| [`src/udp_proxy.rs`](../src/udp_proxy.rs) | 323 | **15 lines only:** `MAGIC` (`L30-32`), `valid_magic()` (`L33-40`), and the 4-line guard `if r.validate_raknet_magic && !valid_magic(data)` (`L172-175`). | **Yes — 308/323 lines (95.4%) reused directly:** `IP_PKTINFO` bind/recv/respond, `Quota`/`Permit`, 1 connected ephemeral socket per `(peer, dst)` (exact requirement of `libjuice`), PPv2 first-packet & per-packet framing, idle reaper, hot-reload. |
+| [`src/ppv2.rs`](../src/ppv2.rs) | 15 | **0 lines** | **100% reused:** encodes IPv4 PPv2 `0x11` (TCP STREAM) and `0x12` (UDP DGRAM), identical to what Geyser signaling & `libjuice` `mux_proxy.c` expect. |
+| [`src/ratelimit.rs`](../src/ratelimit.rs) | 159 | **0 lines** | **100% reused:** `Bucket`, `Counts`, `Lease`, `Capacity` are protocol-agnostic. |
+| [`src/config.rs`](../src/config.rs) | 220 | **2 lines only:** `pub validate_raknet_magic: bool` (`L55-56`). (`proxy_protocol_per_packet` is generic and *more* useful for NetherNet.) | **99% reused.** |
+| [`src/blocklist/nftables.rs`](../src/blocklist/nftables.rs) | 387 | **0 lines** | **100% reused:** UDP `allowlist_v4`, `external_block_v4`, `banned_v4`, and `udp_flood_v4` are port-based and protocol-agnostic. |
+| All other `src/*.rs` | ~1,370 | **0 lines** | **100% reused.** |
+| **Total across codebase** | **~2,474** | **~17 lines (~0.7%), 0 crates** | **>99% generic / reusable.** |
+
+### 4.2 Who Still Uses RakNet?
+1. **Geyser servers running `transport: both`:** Geyser PR #6843 removed `raknet`-only mode, **not** RakNet support — `transport: both` remains supported specifically to bridge older Bedrock clients (`< 26.60`) alongside NetherNet clients (`26.60+`) on separate UDP ports.
+2. **Version-lagging Bedrock clients:** Un-updated mobile/tablet installs, Minecraft Education Edition (which historically trails retail Bedrock releases by months), and console/platform rollout delays.
+3. **Legacy / non-Geyser Bedrock servers & proxies:** Archived **PocketMine-MP** (archived July 2026 at 5.44.3 / Bedrock 1.26.30, RakNet-only), older community forks (Altay, Nukkit, Dragonfly) or internal WaterdogPE backend hops that have not migrated to NetherNet.
+
+### 4.3 Recommendation: **KEEP as an Optional Per-Route Validator (Do Not Remove)**
+* **Keep `validate_raknet_magic`** (either as-is alongside `validate_stun`, or unified into an optional `udp_protocol` validator enum with backwards-compatible config parsing).
+* **Why:** Keeping ~17 lines of pure, zero-dependency Rust costs essentially zero maintenance, zero binary size, and zero runtime overhead when disabled (`validate_raknet_magic = false`), while preserving full support for Geyser's `transport: both` dual-stack deployments and legacy RakNet servers.
+* **What to change:** Update [`config/config.toml`](../config/config.toml) and [`README.md`](../README.md) once implemented so **NetherNet is the primary documented Bedrock configuration**, and `transport: both` + `validate_raknet_magic = true` is clearly documented as an optional legacy compatibility route on a separate UDP port.
+
+---
+
+## 5. Phased Plan, Testing Strategy, Risks & Decisions
+
+### 5.1 Phased Delivery Plan & Effort Sizing
+
+| Phase | Scope | Key Deliverables | Est. Size |
+| --- | --- | --- | --- |
+| **Phase 1: MVP NetherNet for Geyser (`builtin` + `nxs` media)** | Unblock Bedrock 26.60+ through `mc-proxy` with real player IPs and kernel stealth protection. | • `[[signaling_routes]]` (TCP passthrough + PPv2 `0x11` + GeoIP/ASN + rate limits + TLS probe non-banning)<br>• `src/stun.rs` (STUN Binding Request validator) + `validate_stun` & per-route `session_timeout_secs` in `src/udp_proxy.rs`<br>• Multi-TCP-port rules in `src/blocklist/nftables.rs` (input + output FIN/RST drop)<br>• Unit/integration tests + `tests/nftables.sh` update | **Small**<br>(~1–2 days, ~300–400 LOC, **0 new crates**) |
+| **Phase 2: Signaling L7 Hardening & UDP Anti-Spoofing** | Match Java L7 stealth rigor on signaling & stop spoofed STUN floods before socket allocation. | • Bounded HTTP/1.1 validator (`GET /v1/join`, `POST /v1/join/<id>`, `Host` check, <=8 KiB, slowloris/scanner bans)<br>• Zero-dep TLS ClientHello SNI parser for `strict_hostname` under TLS passthrough<br>• `SignalingGrants` IP gate (`require_signaling`) + plaintext SDP `a=ice-ufrag` correlation<br>• Optional RFC 7983 DTLS/STUN ongoing filter + `NXS1` prefix validation | **Medium**<br>(~2–3 days, ~450–600 LOC, 0–1 tiny crate e.g. `httparse 1.10`) |
+| **Phase 3: Optional Edge TLS Termination** | Allow `mc-proxy` to terminate HTTPS signaling for central certs & HTTPS-visible L7/ufrag checks. | • Optional `tls_cert_path` / `tls_key_path` via `tokio-rustls 0.26` (static `musl` clean, cert reload on `SIGHUP`)<br>• Inject `X-Forwarded-Proto: https` (or PPv2 + plaintext HTTP over WireGuard) to Geyser | **Medium**<br>(~2–3 days, ~300–400 LOC, adds `tokio-rustls`) |
+| **Phase 4: Native BDS Support *(Deferred)*** | Only if non-Geyser native BDS support is later requested. | • Evaluate UDP port-range forwarding + L7 SDP `a=candidate` IP rewriting (safe since `a=identity` signs only `a=fingerprint`) vs. separate WebRTC sidecar. | **Large**<br>(1–2+ weeks; out of initial scope) |
+
+### 5.2 Testing Strategy
+
+1. **Automated Rust Unit & Integration Tests (`tests/integration.rs`, `MemoryBlocklist` + mock TCP/UDP servers):**
+   * `src/stun.rs`: valid RFC 5389/8489 Binding Request (with `USERNAME` + `MESSAGE-INTEGRITY`), `NXS1` ufrag, wrong cookie, bad padding/length, RakNet `0x05`/`0x01` rejected, RFC 7983 DTLS/STUN classification.
+   * `src/signaling.rs`: PPv2 `0x11` header + verbatim replay of `GET /v1/join` & keep-alive `POST /v1/join/{id}`; TLS ClientHello passthrough + SNI allow/deny; TLS probe in plaintext mode closes **without banning**; web scanner (`GET /wp-admin`) banned without connecting to backend; oversized (>8 KiB) & stalled connections banned; GeoIP/ASN ban; allowlist immunity; hot-reload route update without dropping active connections.
+   * `src/udp_proxy.rs`: STUN-validated NetherNet route drops non-STUN garbage without opening a backend socket; valid STUN arrives at mock backend with 28-byte PPv2 `0x12` on every datagram (`proxy_protocol_per_packet = true`) and returns raw UDP replies; signaling-gated UDP drops un-signaled IPs and admits signaled IPs / matching `<srv_ufrag>:<cli_ufrag>`.
+2. **Real Kernel `nftables` Smoke Test (`tests/nftables.sh`):**
+   * Extend the disposable network-namespace Docker test to verify `allowlist_v4`, `external_block_v4`, `banned_v4`, `syn_flood_v4`, and outbound `FIN`/`RST` suppression on the signaling TCP port (`19132/tcp`) alongside `25565/tcp` and `19132/udp`.
+3. **Real NetherNet Protocol Clients (Staging / E2E):**
+   * **[`PrismarineJS/node-nethernet`](https://github.com/PrismarineJS/node-nethernet) (Node.js 24+, pure-JS Werift WebRTC):**
+     * *What it can test (verified at commit `6431f0f9`, Oct 2026):* `pingHttp()` (`GET /v1/join`), full-ICE `POST /v1/join/{networkId}`, client `a=identity` EC P-384 signing, server `a=identity` verification + TOFU callback, full ICE/DTLS/SCTP DataChannels through `mc-proxy` -> real Geyser.
+     * *Verified limitations:* (1) **No Xbox/Microsoft auth** — does not obtain a `GameServerToken` JWT, so automated tests against Geyser must set `advanced.bedrock.validate-bedrock-login: false` in the test Geyser instance (which switches Geyser to `TokenTrust.ANY`, verified in `NetherNetServer.java:327`) or supply a token via `prismarine-auth`; (2) **No HTTP signaling server** (`ARCHITECTURE.md`: *"HTTP hosting is not implemented by `Server`"*), so it cannot mock Geyser; (3) **No `AUTO` HTTPS->HTTP fallback** (takes an explicit `http://` or `https://` URL); (4) **Transport-only** (no Bedrock login/gameplay packets unless paired with `bedrock-protocol`).
+   * **`CloudburstMC/Network` Java test harness (`NetherNetHTTPClientSignaling`):** Exercises exact retail `AUTO` HTTPS->HTTP probe fallback and `libjuice` `mux_proxy.c` behavior in CI without a full Paper server.
+   * **Retail Bedrock 26.60+ Client + Real Geyser 2.13+ on Paper:** Final manual verification with `nethernet-debug: true` confirming Geyser logs `SIGNALING_PROXY_PROTOCOL via 10.10.0.1` and `ICE_PROXY_PROTOCOL via 10.10.0.1`, testing both plain HTTP (TOFU prompt) and HTTPS (zero prompt), 60s+ gameplay + reconnect, and `transport: both` with a legacy RakNet client.
+
+### 5.3 Risks & Mitigations
+
+| Risk | Impact | Mitigation |
+| --- | --- | --- |
+| **Banning retail HTTPS-first probe** on plaintext signaling route | Every legitimate Bedrock 26.60+ player gets IP-banned on first join. | Always forward TLS ClientHello in `passthrough` mode, or close **without banning** when `allow_tls_probe = true` in `http` mode. |
+| **First-packet UDP loss** with `proxy_protocol_per_packet = false` | `libjuice` drops all subsequent packets on that relay port until `mc-proxy` times out the session. | Default NetherNet UDP routes to `proxy_protocol_per_packet = true`. |
+| **Idle timeout mismatch** (`30s` in `mc-proxy` vs `120s` in `libjuice`) | Ephemeral port churn causes `libjuice` to reject port reuse while old agent is alive. | Add per-route `session_timeout_secs` defaulting to `120` for NetherNet routes. |
+| **Signaling-gated UDP breaks `nxs` / `hybrid` or roaming IPs** | Legitimate players dropped at UDP gate. | Make `require_signaling` opt-in (off for `nxs`/`hybrid`); prefer `ufrag` correlation in Phase 2 when HTTP is visible (works even across client IP changes). |
+| **`strict_hostname = true` vs. raw-IP Bedrock joins** | Raw IP joins have no TLS SNI (RFC 6066 §3) and send `Host: <ip>:19132`, causing false bans. | Default `strict_hostname = false` on signaling routes unless operator explicitly requires domain-only joins. |
+| **WireGuard MTU (`1420`) + per-packet PPv2 (`28B`)** | Potential fragmentation if a client sends oversized DTLS/SCTP datagrams. | `libdatachannel` DTLS MTU (~1280B) fits within `1364B` headroom; verify under chunk-load E2E test and keep `advanced.bedrock.mtu: 1360` if `transport: both` runs RakNet too. |
+| **Geyser startup DNS failure** on `advertise-addresses` | Geyser refuses to start signaling if a hostname in `advertise-addresses` fails lookup. | Recommend static public IPv4 literal (`"203.0.113.10:19132"`) in `advertise-addresses`. |
+
+### 5.4 Open Questions & Decisions Needed from the User
+
+1. **Where should HTTPS signaling TLS terminate?**
+   * *Option 1 (Simplest, Phase 1):* Terminate TLS in **Geyser** (`bedrock.signaling.builtin.https`), with `mc-proxy` doing TCP passthrough + SNI check + PPv2. Zero cert files on the proxy.
+   * *Option 2 (Phase 3):* Terminate TLS in **`mc-proxy`** (`tokio-rustls`) for central certs + full HTTP L7 and ICE `ufrag` inspection over HTTPS, forwarding plaintext HTTP + PPv2 over WireGuard.
+   * *Option 3:* External **Caddy/nginx** for ACME TLS (trades away `nftables` silent-drop integration on signaling).
+2. **Which Geyser signaling mode(s) do you plan to run?**
+   * `builtin` only (enables full TCP inspection + signaling-gated UDP), `nxs` (Warden) only (UDP media relay only), or `hybrid`?
+3. **Do you still need legacy RakNet (`transport: both`) alongside NetherNet?**
+   * If **no** (`transport: nethernet`): single port `19132` handles both TCP signaling and UDP WebRTC media.
+   * If **yes** (`transport: both`): requires two UDP ports (e.g., `19132/udp` RakNet, `19132/tcp` signaling, `19133/udp` NetherNet media).
+4. **Will Bedrock players connect by domain name or raw IP?**
+   * Domain name enables HTTPS (no TOFU prompt) and `strict_hostname = true` (SNI/`Host` filtering). Raw IP requires plaintext HTTP (TOFU prompt) and `strict_hostname = false`.
+5. **Is native Bedrock Dedicated Server (BDS) in scope, or Geyser / muxed servers only?**
+   * Confirming Geyser-only avoids designing a UDP port-range + SDP-rewriting subsystem that Geyser does not need.
+6. **Desired Phase 2 UDP gating policy:**
+   * Start with STUN validation + `nftables` + GeoIP/ASN only, or enable IP-based signaling gating / ICE `ufrag` correlation by default for `builtin` routes?
+
+---
+
+## References
+
+* **GeyserMC:**
+  * Blog: [Preparing Your Geyser Server for NetherNet](https://geysermc.org/blog/preparing-for-nethernet) (Oct 8, 2026; updated Oct 26, 2026)
+  * Wiki: [HTTPS for NetherNet (`nethernet-https.mdx`)](https://github.com/GeyserMC/GeyserWebsite/blob/master/wiki/geyser/nethernet-https.mdx)
+  * PR #6843: [Turn Bedrock HAProxy protocol on by listing proxies, read PROXY protocol from WebRTC relays, and remove the RakNet-only transport](https://github.com/GeyserMC/Geyser/pull/6843)
+  * Source: [`NetherNetServer.java`](https://github.com/GeyserMC/Geyser/blob/master/core/src/main/java/org/geysermc/geyser/network/bedrock/nethernet/NetherNetServer.java), [`NetherNetChannelInitialiser.java`](https://github.com/GeyserMC/Geyser/blob/master/core/src/main/java/org/geysermc/geyser/network/bedrock/nethernet/NetherNetChannelInitialiser.java), [`GeyserConfig.java`](https://github.com/GeyserMC/Geyser/blob/master/core/src/main/java/org/geysermc/geyser/configuration/GeyserConfig.java), [`gradle/libs.versions.toml`](https://github.com/GeyserMC/Geyser/blob/master/gradle/libs.versions.toml)
+* **Open Collaboration / CloudburstMC / libjuice:**
+  * Article: [Goodbye RakNet, hello NetherNet](https://opencollaboration.dev/articles/nethernet) (Oct 15, 2026)
+  * `CloudburstMC/Network` (`develop`): [`NetherNetHTTPServerSignaling.java`](https://github.com/CloudburstMC/Network/blob/develop/transport-nethernet/src/main/java/org/cloudburstmc/netty/channel/nethernet/signaling/NetherNetHTTPServerSignaling.java), [`NetherNetHTTPClientSignaling.java`](https://github.com/CloudburstMC/Network/blob/develop/transport-nethernet/src/main/java/org/cloudburstmc/netty/channel/nethernet/signaling/NetherNetHTTPClientSignaling.java), [`OptionalProxyProtocol.java`](https://github.com/CloudburstMC/Network/blob/develop/transport-nethernet/src/main/java/org/cloudburstmc/netty/channel/nethernet/signaling/OptionalProxyProtocol.java), [`TlsRejectingHandler.java`](https://github.com/CloudburstMC/Network/blob/develop/transport-nethernet/src/main/java/org/cloudburstmc/netty/util/http/TlsRejectingHandler.java), [`SdpUtil.java`](https://github.com/CloudburstMC/Network/blob/develop/transport-nethernet/src/main/java/org/cloudburstmc/netty/util/nethernet/SdpUtil.java), [`IceProxyProtocolTest.java`](https://github.com/CloudburstMC/Network/blob/develop/transport-nethernet/src/test/java/org/cloudburstmc/netty/util/nethernet/IceProxyProtocolTest.java), [`docs/external-signaling/wire-reference.md`](https://github.com/CloudburstMC/Network/blob/develop/docs/external-signaling/wire-reference.md)
+  * `opencollab-incubator/libjuice`: [`src/mux_proxy.c`](https://github.com/opencollab-incubator/libjuice/blob/master/src/mux_proxy.c), [`src/conn_mux.c`](https://github.com/opencollab-incubator/libjuice/blob/master/src/conn_mux.c) (commits `dd781c6e`, `c975381d`, `1b69a423`)
+* **Mojang Official Protocol Docs:**
+  * [NetherNet HTTP Signaling — Partner Onboarding Guide](https://mojang.github.io/bedrock-protocol-docs/guides/nether-net-onboarding-guide/) ([source Markdown](https://github.com/Mojang/bedrock-protocol-docs/blob/main/additional_docs/NetherNetOnboardingGuide.md))
+* **Testing Libraries & Rust Crates:**
+  * [`PrismarineJS/node-nethernet`](https://github.com/PrismarineJS/node-nethernet) (`ARCHITECTURE.md`, `src/signalling/http.js`, commit `6431f0f9`)
+  * Rust crates (checked on crates.io): `httparse` 1.10.1 (optional zero-copy HTTP/1.x parser), `tokio-rustls` 0.26.6 (optional Phase 3 edge TLS), `str0m` 0.26.0 / `webrtc` 0.17.5 (evaluated and rejected for Option C)
+* **Protocol Standards:**
+  * RFC 5389 / RFC 8489 (STUN), RFC 8445 (ICE), RFC 7675 (ICE Consent Freshness), RFC 7983 (STUN/DTLS/RTP UDP Demultiplexing), RFC 6347 / RFC 9147 (DTLS 1.2 / 1.3), RFC 8261 / RFC 8831 (SCTP over DTLS / WebRTC Data Channels), RFC 8827 §5 (WebRTC `a=identity`), RFC 7515 App. F (Detached JWS), RFC 8785 (JCS), RFC 6066 §3 (TLS SNI), HAProxy PROXY Protocol v2 Specification.
