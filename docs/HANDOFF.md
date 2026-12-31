@@ -94,7 +94,8 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
    * **RakNet First-Packet Validation (`validate_raknet_magic = true`):** Before allocating an ephemeral backend UDP socket for a *new* session, verify the first datagram is at least `17` bytes and contains the 16-byte RakNet offline magic sequence (`00 ff ff 00 fe fe fe fe fd fd fd fd 12 34 56 78`) at the expected offset (bytes `1..17` for Open Connection Request 1 `0x05`, or bytes `9..25` for Unconnected Ping `0x01`/`0x02`). Silently drop anything else without allocating a socket or spawning a task—preventing spoofed UDP floods from exhausting file descriptors.
    * **PPv2 over UDP (`proxy_protocol = true`):** When forwarding to Geyser with this proxy's IP listed in `advanced.bedrock.haproxy-protocol-whitelisted-ips` (`10.10.0.1` over WireGuard; current Geyser has no Bedrock `use-haproxy-protocol` flag), prepend the 28-byte IPv4 PPv2 header with protocol byte `0x12` (`AF_INET` + `DGRAM`) to the first datagram of a new session (or every datagram if `proxy_protocol_per_packet = true`; default `false` for Geyser's session-initial PPv2).
    * **NetherNet First-Packet Validation (`validate_stun = true`):** For Geyser's WebRTC port, open a session only for a well-formed STUN Binding Request with `USERNAME` and `MESSAGE-INTEGRITY` (`src/stun.rs`). Set `proxy_protocol_per_packet = true`. A route uses either this or `validate_raknet_magic`, not both.
-   * **NetherNet signaling (`[[signaling_routes]]`, `src/signaling.rs`):** Accept TCP on the Bedrock port with the same firewall rules, GeoIP/ASN policy and accept-rate cap as Java. Read the first request head within `signaling_timeout_ms`, at most 8,192 bytes. Only `GET /v1/join` and `POST /v1/join/<id>` pass. Then send PPv2 (`0x11`), replay the bytes and relay for at most 120 seconds and 64 KiB of client data. End a TLS handshake with `FIN` and **never ban it**: clients try HTTPS first and then retry over HTTP. See [NETHERNET-PLAN.md](NETHERNET-PLAN.md).
+   * **NetherNet signaling (`[[signaling_routes]]`, `src/signaling.rs`):** Accept TCP on the Bedrock port with the same firewall rules, GeoIP/ASN policy and accept-rate cap as Java. Read the first request head within `signaling_timeout_ms`, at most 8,192 bytes. Only `GET /v1/join` and `POST /v1/join/<id>` pass. Then send PPv2 (`0x11`) and relay the bytes unchanged, one request and response at a time, for at most 120 seconds and 64 KiB of client data. Refuse ambiguous framing, control characters, an unknown `Expect` and a malformed request line (`src/http.rs`) by closing, without a ban. If the backend answers before the request body ends, pass on the answer and close. Count further requests on a connection against `signaling_per_10s`. End a TLS handshake with `FIN` and **never ban it**: clients try HTTPS first and then retry over HTTP. See [NETHERNET-PLAN.md](NETHERNET-PLAN.md).
+   * **Signaling Gate (`require_signaling = "<signaling route>"`):** Open a session only if the STUN `USERNAME` matches the ICE names of a join that the backend answered on that route (`src/grants.rs`). Do not compare source IPs. Charge the session to the address that signaled. For `signaling_resume_secs` after a start or a change to the route, let an unknown check open a trial session. It ends after 5 seconds unless the backend sends a STUN success response to one of its checks, and trials may use a quarter of `max_udp_sessions`. That response does not prove the source address, so never charge a trial or a resumed join to the address: each resumed join has its own allowance of `max_udp_sessions_per_ip`. The allowlist does not bypass the gate.
 3. **UDP Session Hardening & Buffers (Applies to Both Modes):**
    * **Bounded Global & Per-IP Session Caps:** Cap the global session table to `max_udp_sessions` (default `4096`) and cap concurrent sessions per source IP to `max_udp_sessions_per_ip` (default `4`).
    * **Connected Backend Sockets:** Call `backend_socket.connect(target)` on every ephemeral backend UDP socket so the kernel discards stray UDP packets from non-backend IPs.
@@ -172,8 +173,12 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 | Signaling: Head Over `8192 B` | 1st offense | Silent drop + **15m** ban |
 | Signaling: Partial Head at Timeout | `3000 ms` | Silent drop + **5m** ban |
 | Signaling: Nothing Sent at Timeout, or Early Close | `3000 ms` | Close (no ban) |
-| Signaling Rate (Per-IP) | `20 / 10s` (burst `30`) | Close (no ban) |
+| Signaling Rate (Per-IP, Connections and Further Requests) | `20 / 10s` (burst `30`) | Close (no ban) |
 | Signaling Connections (Per Listener / Per-IP) | `1024` / `8` | Close (no ban) |
+| Signaling: Bad Framing, or Any Bad Request After the First | Always | Close (no ban) |
+| Signaling Grants (Global / Per-IP) | `4096` / `16` | Evict the oldest, unused first |
+| Signaling Grant Lifetime | `60 s`, and while in use | Forget the join |
+| UDP Check Without a Grant | Always, after the resume window | Silent drop (no ban) |
 
 * **Clean Shutdown:** Trap `SIGINT` and `SIGTERM`, stop accepting connections, remove the admin Unix socket, and delete the proxy's dedicated `nftables` table (`inet mc_stealth_proxy`) so no orphaned kernel rules remain. Both signals must also work during startup, including while a feed download or DNS lookup is stalled.
 * **Observability:** Structured JSON logs (`tracing`) + optional local Prometheus `/metrics` endpoint (active TCP/UDP sessions, drops by reason, active bans, external feed range count).
@@ -329,6 +334,12 @@ signaling_per_10s = 20
 signaling_burst = 30
 max_signaling_connections = 1024
 max_signaling_per_ip = 8
+# A join answered by Geyser may open UDP sessions for this long. See require_signaling below.
+signaling_grant_ttl_secs = 60
+max_signaling_grants = 4096
+max_signaling_grants_per_ip = 16
+# After a proxy restart, players already in game may resume for this long. 0 disables it.
+signaling_resume_secs = 30
 
 # proxy_protocol must match the backend. A mismatch breaks every join.
 #   true:  Paper with proxies.proxy-protocol: true, or Velocity with haproxy-protocol = true
@@ -367,6 +378,7 @@ proxy_protocol = true
 proxy_protocol_per_packet = true
 require_active_tcp = false
 validate_stun = true
+require_signaling = "bedrock-signaling" # Only for a join seen on that route. Not for nxs or hybrid
 
 [[udp_routes]]
 name = "simple-voice-chat"
@@ -386,6 +398,8 @@ src/
 ├── bans.rs            # Bounded automatic ban batches and commit acknowledgements
 ├── proxy.rs           # TCP listener (EMFILE backoff), TCP_NODELAY/keepalive, refcounted active_tcp_ips
 ├── signaling.rs       # NetherNet HTTP signaling relay (TLS probe refusal, first request check)
+├── http.rs            # Strict HTTP/1.1 framing for the signaling relay
+├── grants.rs          # Bounded store of answered joins that may open UDP sessions
 ├── stun.rs            # First-packet STUN check for NetherNet media
 ├── udp_proxy.rs       # Bounded UDP forwarder (STUN or RakNet validation, TCP-gated voice chat, PPv2 Geyser)
 ├── feeds.rs           # Bounded external IP/CIDR feed fetcher, parser, range aggregator & refresher

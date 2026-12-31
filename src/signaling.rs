@@ -1,23 +1,33 @@
 //! NetherNet HTTP signaling. Bedrock clients ask `GET /v1/join` whether the server speaks
 //! NetherNet, then exchange WebRTC descriptions with `POST /v1/join/{id}`. The proxy checks
-//! the first request head and relays the rest of the connection to the backend.
+//! each request, relays one exchange at a time and records the ICE names of accepted joins.
 use crate::{
     config::Limits,
+    grants,
+    http::{self, Body, Decoder, Malformed, HEAD},
     proxy::{connect, deny, header, ms, Violation},
     App, RuntimeState,
 };
-use anyhow::Result;
-use std::{net::SocketAddrV4, sync::Arc, time::Duration};
+use anyhow::{ensure, Result};
+use std::{
+    net::{Ipv4Addr, SocketAddrV4},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
-    io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{
+        tcp::{ReadHalf, WriteHalf},
+        TcpStream,
+    },
     time::timeout,
 };
 
-// Geyser caps both the headers and the body of a request at this size.
-const HEAD: usize = 8192;
-// Client bytes relayed after the first head. Bounds the joins on one kept connection.
-const UPLOAD: u64 = 64 * 1024;
+// Client bytes on one kept connection. Bounds the joins it can carry.
+const UPLOAD: usize = 64 * 1024;
+// Backend bytes on one connection, and in one answer. Geyser's take about 4 KiB.
+const DOWNLOAD: usize = 1024 * 1024;
+const ANSWER: usize = 32 * 1024;
 // Geyser closes idle connections after 30 seconds. This also ends ones that trickle.
 const LIFETIME: Duration = Duration::from_secs(120);
 const LINGER: Duration = Duration::from_secs(1);
@@ -46,31 +56,55 @@ fn classify(data: &[u8]) -> First {
     }
     First::Other
 }
-/// Reads up to the end of the first request head and returns the bytes read. None means a
-/// TLS handshake.
-async fn read_head(
-    r: &mut (impl AsyncRead + Unpin),
-    head: &mut [u8],
-    used: &mut usize,
-) -> Result<Option<usize>, Violation> {
-    for _ in 0..HEAD {
-        // Clients may probe and leave, so an early close is not an offense.
-        let n = r.read(&mut head[*used..]).await.unwrap_or(0);
-        if n == 0 {
-            return Err(Violation("signaling_closed", 0));
+/// One side of a relayed connection.
+struct Peer<R> {
+    stream: R,
+    // Received and not yet passed on.
+    data: Vec<u8>,
+    // What the peer may still send.
+    left: usize,
+}
+impl<R: AsyncRead + Unpin> Peer<R> {
+    fn new(stream: R, left: usize) -> Self {
+        Self {
+            stream,
+            data: Vec::new(),
+            left,
         }
-        let recent = used.saturating_sub(3);
-        *used += n;
-        match classify(&head[..*used]) {
+    }
+    /// Reads once. Returns zero when the peer has finished or used up its allowance.
+    async fn fill(&mut self) -> std::io::Result<usize> {
+        let mut buf = [0; 2048];
+        let size = self.left.min(buf.len());
+        let n = self.stream.read(&mut buf[..size]).await?;
+        debug_assert!(n <= self.left);
+        self.left -= n;
+        self.data.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+    fn take(&mut self, n: usize) -> Vec<u8> {
+        debug_assert!(n <= self.data.len());
+        self.data.drain(..n).collect()
+    }
+}
+/// Reads up to the end of a request head and returns its length. None means a TLS handshake.
+async fn read_head<R: AsyncRead + Unpin>(r: &mut Peer<R>) -> Result<Option<usize>, Violation> {
+    let mut searched = 0;
+    for _ in 0..=HEAD {
+        match classify(&r.data) {
             First::Tls => return Ok(None),
             First::Other => return Err(Violation("signaling_request", 1800)),
             First::Join | First::Partial => {}
         }
-        if head[recent..*used].windows(4).any(|w| w == b"\r\n\r\n") {
-            return Ok(Some(*used));
+        match http::head_end(&r.data, searched) {
+            Some(end) if end <= HEAD => return Ok(Some(end)),
+            Some(_) => break,
+            None if r.data.len() >= HEAD => break,
+            None => searched = r.data.len().saturating_sub(3),
         }
-        if *used == head.len() {
-            break;
+        // Clients may probe and leave, so an early close is not an offense.
+        if r.fill().await.unwrap_or(0) == 0 {
+            return Err(Violation("signaling_closed", 0));
         }
     }
     Err(Violation("signaling_size", 900))
@@ -78,23 +112,26 @@ async fn read_head(
 async fn inspect(
     app: &App,
     s: &RuntimeState,
-    client: &mut TcpStream,
+    client: &mut Peer<&mut TcpStream>,
     peer: SocketAddrV4,
-    head: &mut [u8],
-) -> Result<Option<usize>, Violation> {
-    debug_assert_eq!(head.len(), HEAD);
+) -> Result<Option<Request>, Violation> {
+    debug_assert!(client.data.is_empty());
     let l: &Limits = &s.config.limits;
     if s.geo_blocked(*peer.ip()) {
         return Err(Violation("geo", s.config.geoip.ban_ttl_secs));
     }
     app.rates.lock().signaling(l, *peer.ip())?;
-    let mut used = 0;
-    let wait = ms(l.signaling_timeout_ms);
-    match timeout(wait, read_head(client, head, &mut used)).await {
-        Ok(result) => result,
+    let end = match timeout(ms(l.signaling_timeout_ms), read_head(client)).await {
+        Ok(result) => result?,
         // Never ban a TLS probe or a connection that has sent nothing.
-        Err(_) if used == 0 || head[0] == 0x16 => Err(Violation("signaling_idle", 0)),
-        Err(_) => Err(Violation("signaling_timeout", 300)),
+        Err(_) if matches!(client.data.first(), None | Some(0x16)) => {
+            return Err(Violation("signaling_idle", 0));
+        }
+        Err(_) => return Err(Violation("signaling_timeout", 300)),
+    };
+    match end.map(|n| Request::next(client, n)).transpose() {
+        Ok(request) => Ok(request),
+        Err(_) => Err(Violation("signaling_http", 0)),
     }
 }
 /// Clients try HTTPS first and fall back to HTTP when the peer closes instead of speaking
@@ -102,7 +139,7 @@ async fn inspect(
 /// the same and drain what the client still sends.
 async fn refuse_tls(mut client: TcpStream) -> Result<()> {
     client.shutdown().await?;
-    let mut rest = client.take(UPLOAD);
+    let mut rest = client.take(UPLOAD as u64);
     let drained = timeout(LINGER, tokio::io::copy(&mut rest, &mut tokio::io::sink())).await;
     tracing::debug!(clean = drained.is_ok(), "TLS probe refused");
     Ok(())
@@ -122,15 +159,16 @@ pub(crate) async fn handle(
     else {
         return deny(&app, client, ip, Violation("signaling_limit", 0)).await;
     };
-    let mut head = vec![0; HEAD];
-    let used = match inspect(&app, &s, &mut client, peer, &mut head).await {
-        Ok(Some(used)) => used,
+    let mut input = Peer::new(&mut client, UPLOAD);
+    let first = match inspect(&app, &s, &mut input, peer).await {
+        Ok(Some(request)) => request,
         Ok(None) => {
             app.metrics.drop_one("signaling_tls");
             return refuse_tls(client).await;
         }
         Err(violation) => return deny(&app, client, ip, violation).await,
     };
+    let (data, left) = (input.data, input.left);
     let Some(route) = s.config.signaling_routes.get(index) else {
         return Ok(());
     };
@@ -138,12 +176,205 @@ pub(crate) async fn handle(
     if route.proxy_protocol {
         header(&mut server, &client, peer).await?;
     }
-    server.write_all(&head[..used]).await?;
-    drop((head, s));
-    let (read, write) = client.split();
-    let mut front = tokio::io::join(read.take(UPLOAD), write);
-    timeout(LIFETIME, copy_bidirectional(&mut front, &mut server)).await??;
-    Ok(())
+    drop(s);
+    let (stream, client_out) = client.split();
+    let (backend, server_out) = server.split();
+    let relay = Relay {
+        client: Peer { stream, data, left },
+        client_out,
+        server: Peer::new(backend, DOWNLOAD),
+        server_out,
+    };
+    let result = timeout(LIFETIME, relay.run(&app, first, ip, index)).await?;
+    if result.as_ref().is_err_and(|e| e.is::<Malformed>()) {
+        app.metrics.drop_one("signaling_http");
+    }
+    result
+}
+struct Request {
+    head: Vec<u8>,
+    body: Body,
+}
+impl Request {
+    /// Takes the head that ends at the given offset.
+    fn next<R: AsyncRead + Unpin>(from: &mut Peer<R>, end: usize) -> Result<Self, Malformed> {
+        let head = from.take(end);
+        let body = http::request_body(&head)?;
+        Ok(Self { head, body })
+    }
+}
+struct Answer {
+    status: u16,
+    raw: Vec<u8>,
+    content: Vec<u8>,
+    last: bool,
+}
+struct Relay<'a> {
+    client: Peer<ReadHalf<'a>>,
+    client_out: WriteHalf<'a>,
+    server: Peer<ReadHalf<'a>>,
+    server_out: WriteHalf<'a>,
+}
+impl Relay<'_> {
+    /// Sends the next request only after the answer to the previous one. Geyser answers a
+    /// join later than a status request that follows it, so the order of pipelined answers
+    /// would not say which join they belong to.
+    async fn run(mut self, app: &App, first: Request, ip: Ipv4Addr, route: usize) -> Result<()> {
+        let mut request = first;
+        // Every request takes some of the client's allowance.
+        for _ in 0..UPLOAD / GET.len() {
+            let join = request.head.starts_with(POST);
+            self.server_out.write_all(&request.head).await?;
+            let (offer, answer) = self.exchange(request.body).await?;
+            let Some(offer) = offer else {
+                return self.reject(&answer.raw).await;
+            };
+            if join && matches!(answer.status, 200..=299) {
+                record(app, route, ip, &offer, &answer.content);
+            }
+            // The client may send its first check as soon as it has this.
+            self.client_out.write_all(&answer.raw).await?;
+            if answer.last {
+                return Ok(());
+            }
+            let Some(next) = self.next().await? else {
+                return Ok(());
+            };
+            // The first request paid with its connection.
+            let state = app.state.load();
+            let paid = app.rates.lock().signaling(&state.config.limits, ip);
+            if let Err(Violation(reason, _)) = paid {
+                app.metrics.drop_one(reason);
+                return Ok(());
+            }
+            request = next;
+        }
+        Ok(())
+    }
+    /// Passes on a body and reads the answer. Clients may wait for "100 Continue" before the
+    /// body, so do both at once. Returns no content if the answer came before the body ended.
+    async fn exchange(&mut self, body: Body) -> Result<(Option<Vec<u8>>, Answer)> {
+        let sending = transfer(&mut self.client, body, HEAD, &mut self.server_out);
+        let answering = receive(&mut self.server, &mut self.client_out);
+        tokio::pin!(answering);
+        let sent = tokio::select! {
+            // A finished body counts first, so that a prompt answer is not taken for an early one.
+            biased;
+            sent = sending => sent,
+            answer = &mut answering => return Ok((None, answer?)),
+        };
+        match sent {
+            Ok(offer) => Ok((Some(offer), answering.await?)),
+            // The backend may have answered before it closed.
+            Err(e) if e.is::<Unsent>() => Ok((None, timeout(LINGER, answering).await??)),
+            Err(e) => Err(e),
+        }
+    }
+    /// Passes on an answer that came before the end of the body, then closes. The backend may
+    /// read what is left of the body as another request, so nothing else may follow. Unread
+    /// data would turn the close into a reset, which can cost the client the answer.
+    async fn reject(&mut self, raw: &[u8]) -> Result<()> {
+        self.client_out.write_all(raw).await?;
+        self.client_out.shutdown().await?;
+        let mut rest = (&mut self.client.stream).take(self.client.left as u64);
+        let drained = timeout(LINGER, tokio::io::copy(&mut rest, &mut tokio::io::sink())).await;
+        tracing::debug!(clean = drained.is_ok(), "request answered early");
+        Ok(())
+    }
+    /// Waits for another request. None means that either side is done.
+    async fn next(&mut self) -> Result<Option<Request>> {
+        ensure!(self.server.data.is_empty(), Malformed("answer"));
+        tokio::select! {
+            head = read_head(&mut self.client) => match head {
+                Ok(Some(end)) => Ok(Some(Request::next(&mut self.client, end)?)),
+                Err(Violation("signaling_closed", _)) => Ok(None),
+                // Not banned. The first request was valid.
+                _ => Err(Malformed("request").into()),
+            },
+            read = self.server.fill() => {
+                ensure!(read? == 0, Malformed("answer"));
+                Ok(None)
+            }
+        }
+    }
+}
+/// The receiver of a body closed before its end.
+#[derive(Debug)]
+struct Unsent;
+impl std::fmt::Display for Unsent {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("closed before the end of a body")
+    }
+}
+impl std::error::Error for Unsent {}
+/// Passes on one body as it arrives, and returns its content.
+async fn transfer<R, W>(from: &mut Peer<R>, body: Body, limit: usize, to: &mut W) -> Result<Vec<u8>>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut decoder = Decoder::new(body, limit);
+    // Every read uses some of the allowance.
+    for _ in 0..=from.left {
+        let used = decoder.push(&from.data)?;
+        to.write_all(&from.take(used)).await.map_err(|_| Unsent)?;
+        if decoder.done() {
+            break;
+        }
+        if from.fill().await? == 0 {
+            ensure!(decoder.may_close(), "closed within a body");
+            break;
+        }
+    }
+    Ok(decoder.content)
+}
+/// Reads the answer to one request. Passes on interim answers at once.
+async fn receive<R, W>(server: &mut Peer<R>, client: &mut W) -> Result<Answer>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    for _ in 0..8 {
+        let mut raw = answer_head(server).await?;
+        let (status, body) = http::response(&raw)?;
+        // After 101 the connection would no longer carry HTTP.
+        ensure!(status != 101, Malformed("status"));
+        if status < 200 {
+            client.write_all(&raw).await?;
+            continue;
+        }
+        let content = transfer(server, body, ANSWER, &mut raw).await?;
+        return Ok(Answer {
+            status,
+            raw,
+            content,
+            last: body == Body::UntilClose,
+        });
+    }
+    Err(Malformed("status").into())
+}
+async fn answer_head<R: AsyncRead + Unpin>(server: &mut Peer<R>) -> Result<Vec<u8>> {
+    let mut searched = 0;
+    for _ in 0..=HEAD {
+        if let Some(end) = http::head_end(&server.data, searched) {
+            ensure!(end <= HEAD, Malformed("answer"));
+            return Ok(server.take(end));
+        }
+        ensure!(server.data.len() < HEAD, Malformed("answer"));
+        searched = server.data.len().saturating_sub(3);
+        ensure!(server.fill().await? > 0, "closed without an answer");
+    }
+    Err(Malformed("answer").into())
+}
+/// Lets the UDP routes behind this signaling route recognize the player.
+fn record(app: &App, route: usize, ip: Ipv4Addr, offer: &[u8], answer: &[u8]) {
+    let Some(name) = grants::username(offer, answer) else {
+        app.metrics.drop_one("signaling_ufrag");
+        tracing::warn!(%ip, "no ICE names in an accepted join");
+        return;
+    };
+    let state = app.state.load();
+    app.grants.insert(route, &name, ip, &state.config.limits);
 }
 
 #[cfg(test)]
@@ -172,16 +403,33 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn answer_heads_are_bounded() {
+        for (padding, expected) in [(HEAD - 24, true), (HEAD - 23, false), (HEAD, false)] {
+            let raw = format!("HTTP/1.1 200 OK\r\nX: {}\r\n\r\n", "x".repeat(padding));
+            assert_eq!(raw.len(), padding + 24);
+            let mut peer = Peer::new(raw.as_bytes(), DOWNLOAD);
+            assert_eq!(answer_head(&mut peer).await.is_ok(), expected);
+        }
+    }
+    async fn head(data: &[u8]) -> (Result<Option<usize>, Violation>, usize) {
+        let mut peer = Peer::new(data, UPLOAD);
+        let result = read_head(&mut peer).await;
+        (result, peer.data.len())
+    }
+    #[tokio::test]
     async fn heads_are_bounded_and_may_carry_a_body() {
-        let mut head = vec![0; HEAD];
         let raw = b"POST /v1/join/1 HTTP/1.1\r\nHost: a\r\n\r\nv=0";
-        let got = read_head(&mut &raw[..], &mut head, &mut 0).await;
-        assert!(matches!(got, Ok(Some(n)) if n == raw.len()));
+        let got = head(raw).await;
+        assert!(matches!(got, (Ok(Some(n)), all) if n + 3 == raw.len() && all == raw.len()));
         let mut long = b"GET /v1/join HTTP/1.1\r\nX: ".to_vec();
         long.resize(HEAD + 1, b'x');
-        let got = read_head(&mut &long[..], &mut head, &mut 0).await;
+        let got = head(&long).await.0;
         assert!(matches!(got, Err(Violation("signaling_size", 900))));
-        let got = read_head(&mut &long[..100], &mut head, &mut 0).await;
+        let got = head(&long[..100]).await.0;
         assert!(matches!(got, Err(Violation("signaling_closed", 0))));
+        // The end of the head counts too, not only a head without one.
+        long.extend(b"\r\n\r\n");
+        let got = head(&long).await.0;
+        assert!(matches!(got, Err(Violation("signaling_size", 900))));
     }
 }

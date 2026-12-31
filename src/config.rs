@@ -66,6 +66,8 @@ pub struct Udp {
     pub validate_raknet_magic: bool,
     #[serde(default)]
     pub validate_stun: bool,
+    /// Name of the signaling route that must have seen the join behind a new session.
+    pub require_signaling: Option<String>,
 }
 /// NetherNet HTTP signaling over TCP.
 #[derive(Deserialize, Clone)]
@@ -146,6 +148,13 @@ impl Config {
                     && !(u.validate_raknet_magic && u.validate_stun),
                 "invalid UDP route"
             );
+            if let Some(name) = &u.require_signaling {
+                let matches = self.signaling_routes.iter().filter(|r| r.name == *name);
+                ensure!(
+                    u.validate_stun && !u.require_active_tcp && matches.count() == 1,
+                    "require_signaling needs validate_stun and the name of one signaling route"
+                );
+            }
             ensure!(
                 !self.udp_routes[..i]
                     .iter()
@@ -195,6 +204,10 @@ pub struct Limits {
     pub signaling_burst: usize,
     pub max_signaling_connections: usize,
     pub max_signaling_per_ip: usize,
+    pub signaling_grant_ttl_secs: usize,
+    pub max_signaling_grants: usize,
+    pub max_signaling_grants_per_ip: usize,
+    pub signaling_resume_secs: usize,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -225,6 +238,10 @@ impl Default for Limits {
             signaling_burst: 30,
             max_signaling_connections: 1024,
             max_signaling_per_ip: 8,
+            signaling_grant_ttl_secs: 60,
+            max_signaling_grants: 4096,
+            max_signaling_grants_per_ip: 16,
+            signaling_resume_secs: 30,
         }
     }
 }
@@ -258,6 +275,9 @@ impl Limits {
                 self.signaling_burst,
                 self.max_signaling_connections,
                 self.max_signaling_per_ip,
+                self.signaling_grant_ttl_secs,
+                self.max_signaling_grants,
+                self.max_signaling_grants_per_ip,
             ]
             .into_iter()
             .all(|v| (1..=86400000).contains(&v)),
@@ -268,7 +288,9 @@ impl Limits {
                 && self.max_login_start_bytes <= 256
                 && self.max_ratelimit_entries <= 65536
                 && self.max_udp_sessions <= 65536
-                && self.max_signaling_connections <= 65536,
+                && self.max_signaling_connections <= 65536
+                && self.max_signaling_grants <= 65536
+                && self.signaling_resume_secs <= 300,
             "limit exceeds fixed capacity"
         );
         Ok(())

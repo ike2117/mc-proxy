@@ -13,7 +13,8 @@ use tokio::io::Interest;
 
 use crate::{
     config::{Limits, Udp},
-    ppv2, stun, App,
+    grants::{Owner, Ticket},
+    ppv2, stun, App, RuntimeState,
 };
 use anyhow::{ensure, Result};
 use parking_lot::Mutex;
@@ -29,6 +30,11 @@ use tokio::{
     task::JoinSet,
     time::{sleep_until, Instant},
 };
+
+// After a start, only the backend still knows the players in game. For signaling_resume_secs
+// a check without a grant may open a trial session. It ends after this time unless the
+// backend, which can verify the check, has answered it.
+const TRIAL: Duration = Duration::from_secs(5);
 
 const MAGIC: [u8; 16] = [
     0, 255, 255, 0, 254, 254, 254, 254, 253, 253, 253, 253, 18, 52, 86, 120,
@@ -50,45 +56,139 @@ pub fn bind(addr: SocketAddrV4) -> Result<UdpSocket> {
     sock.bind(&addr.into())?;
     Ok(UdpSocket::from_std(sock.into())?)
 }
+/// Whose share of sessions one uses.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Share {
+    Of(Owner),
+    // A source that nothing has proved. Apart, so that forged checks use up nothing of the
+    // address they name.
+    Trial(Ipv4Addr),
+}
 #[derive(Default)]
 struct Usage {
     total: usize,
-    counts: HashMap<Ipv4Addr, usize>,
+    trials: usize,
+    counts: HashMap<Share, usize>,
+}
+impl Usage {
+    fn add(&mut self, share: Share, l: &Limits) -> bool {
+        let trial = matches!(share, Share::Trial(_));
+        // Trials get a quarter of the table, so that forged ones leave room for joins.
+        if self.total >= l.max_udp_sessions
+            || (trial && self.trials >= l.max_udp_sessions.div_ceil(4))
+            || self.counts.get(&share).copied().unwrap_or(0) >= l.max_udp_sessions_per_ip
+        {
+            return false;
+        }
+        *self.counts.entry(share).or_default() += 1;
+        self.total += 1;
+        self.trials += usize::from(trial);
+        true
+    }
+    fn remove(&mut self, share: Share) {
+        debug_assert!(self.total > 0);
+        self.total -= 1;
+        self.trials -= usize::from(matches!(share, Share::Trial(_)));
+        if let Some(n) = self.counts.get_mut(&share) {
+            debug_assert!(*n > 0);
+            *n -= 1;
+            if *n == 0 {
+                let removed = self.counts.remove(&share);
+                debug_assert_eq!(removed, Some(0));
+            }
+        }
+    }
 }
 #[derive(Default)]
 pub struct Quota(Mutex<Usage>);
-struct Permit(Arc<App>, Ipv4Addr);
+struct Permit {
+    app: Arc<App>,
+    share: Share,
+}
 impl Quota {
     pub fn total(&self) -> usize {
         self.0.lock().total
     }
-    fn reserve(app: &Arc<App>, ip: Ipv4Addr, l: &Limits) -> Option<Permit> {
-        let mut q = app.udp.0.lock();
-        if q.total >= l.max_udp_sessions {
-            return None;
+    fn reserve(app: &Arc<App>, share: Share, l: &Limits) -> Option<Permit> {
+        let app = app.clone();
+        let added = app.udp.0.lock().add(share, l);
+        added.then(|| Permit { app, share })
+    }
+}
+impl Permit {
+    /// Moves the session to another share in one step, so that no other session can take its
+    /// place meanwhile. Returns false, and changes nothing, if that share is used up.
+    fn transfer(&mut self, share: Share, l: &Limits) -> bool {
+        let mut usage = self.app.udp.0.lock();
+        let used = usage.counts.get(&share).copied().unwrap_or(0);
+        if used >= l.max_udp_sessions_per_ip {
+            return false;
         }
-        let n = q.counts.entry(ip).or_default();
-        if *n >= l.max_udp_sessions_per_ip {
-            return None;
-        }
-        *n += 1;
-        q.total += 1;
-        Some(Permit(app.clone(), ip))
+        usage.remove(self.share);
+        // A reload may have lowered the total. The session was there before.
+        *usage.counts.entry(share).or_default() += 1;
+        usage.total += 1;
+        usage.trials += usize::from(matches!(share, Share::Trial(_)));
+        self.share = share;
+        true
     }
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut q = self.0.udp.0.lock();
-        debug_assert!(q.total > 0);
-        q.total -= 1;
-        if let Some(n) = q.counts.get_mut(&self.1) {
-            debug_assert!(*n > 0);
-            *n -= 1;
-            if *n == 0 {
-                let removed = q.counts.remove(&self.1);
-                debug_assert_eq!(removed, Some(0));
-            }
+        self.app.udp.0.lock().remove(self.share);
+    }
+}
+/// A session that the backend has yet to confirm.
+struct Trial {
+    // The signaling route and the username of the join.
+    route: usize,
+    name: Vec<u8>,
+    // The latest checks passed on. Clients may send more before the first answer.
+    checks: [Option<stun::Transaction>; 4],
+}
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Open,
+    Unproven,
+    Full,
+}
+/// What a session holds while it exists.
+struct Admission {
+    permit: Permit,
+    ticket: Option<Ticket>,
+    trial: Option<Trial>,
+}
+impl Admission {
+    fn sent(&mut self, data: &[u8]) {
+        if let (Some(trial), Some(id)) = (&mut self.trial, stun::requested(data)) {
+            trial.checks.rotate_right(1);
+            trial.checks[0] = Some(id);
         }
+    }
+    /// Turns a trial into an ordinary session once the backend answers one of its checks,
+    /// because it answers only those it could verify. Other data proves nothing: the backend
+    /// may still be sending to an earlier session that had the same port.
+    ///
+    /// The answer does not prove the player's address. Anyone in the game can send a valid
+    /// check from a forged one, so the join itself pays for the session.
+    fn received(&mut self, app: &App, data: &[u8]) -> Verdict {
+        let Some(trial) = &self.trial else {
+            return Verdict::Open;
+        };
+        let answered = stun::confirmed(data);
+        if answered.is_none() || !trial.checks.contains(&answered) {
+            return Verdict::Unproven;
+        }
+        let state = app.state.load();
+        let l = &state.config.limits;
+        let ticket = app.grants.resume(trial.route, &trial.name, l);
+        if !self.permit.transfer(Share::Of(ticket.owner()), l) {
+            return Verdict::Full;
+        }
+        debug_assert!(self.ticket.is_none());
+        self.ticket = Some(ticket);
+        self.trial = None;
+        Verdict::Open
     }
 }
 struct Session {
@@ -98,7 +198,8 @@ struct Session {
     route: Udp,
     peer: SocketAddrV4,
     dst: Ipv4Addr,
-    _permit: Permit,
+    opened: Instant,
+    admission: Mutex<Admission>,
 }
 fn allowed(app: &App, r: &Udp, ip: Ipv4Addr) -> bool {
     let s = app.state.load();
@@ -115,7 +216,13 @@ fn allowed(app: &App, r: &Udp, ip: Ipv4Addr) -> bool {
     }
 }
 impl Session {
-    async fn reply(&self, app: &App, front: &UdpSocket) -> Result<()> {
+    fn deadline(&self, ttl: Duration) -> Instant {
+        if self.admission.lock().trial.is_some() {
+            return self.opened + TRIAL;
+        }
+        *self.last.lock() + ttl
+    }
+    async fn reply(&self, app: &Arc<App>, front: &UdpSocket) -> Result<()> {
         let mut buf = [0; 2049];
         let mut updates = app.reloaded.subscribe();
         loop {
@@ -125,12 +232,11 @@ impl Session {
             }
             let ttl = Duration::from_secs(state.config.limits.udp_session_timeout_secs as u64);
             drop(state);
-            let deadline = *self.last.lock() + ttl;
             tokio::select! {
                 _ = app.stop.cancelled() => return Ok(()),
                 changed = updates.changed() => changed?,
-                _ = sleep_until(deadline) => {
-                    if self.last.lock().elapsed() >= ttl {
+                _ = sleep_until(self.deadline(ttl)) => {
+                    if self.deadline(ttl) <= Instant::now() {
                         return Ok(());
                     }
                 }
@@ -139,6 +245,11 @@ impl Session {
                     if n > 2048 || !allowed(app, &self.route, *self.peer.ip()) {
                         continue;
                     }
+                    let verdict = self.admission.lock().received(app, &buf[..n]);
+                    if verdict == Verdict::Unproven {
+                        continue;
+                    }
+                    ensure!(verdict == Verdict::Open, "no session left for a resumed player");
                     *self.last.lock() = Instant::now();
                     ensure!(respond(front, &buf[..n], self.peer, self.dst).await? == n);
                 }
@@ -147,6 +258,7 @@ impl Session {
     }
     async fn send(&self, data: &[u8], first: bool, local: SocketAddrV4) -> Result<()> {
         ensure!(data.len() <= 2048);
+        self.admission.lock().sent(data);
         let mut packet = [0; 2076];
         let payload =
             if self.route.proxy_protocol && (first || self.route.proxy_protocol_per_packet) {
@@ -165,10 +277,67 @@ struct Listener {
     app: Arc<App>,
     front: Arc<UdpSocket>,
     index: usize,
+    route: Option<Udp>,
+    resume_until: Instant,
     sessions: HashMap<(SocketAddrV4, Ipv4Addr), Arc<Session>>,
     jobs: JoinSet<(SocketAddrV4, Ipv4Addr)>,
 }
 impl Listener {
+    /// Starts the resume window when the route is new or has changed, which ends its sessions.
+    fn update(&mut self) {
+        let state = self.app.state.load();
+        let route = state.config.udp_routes.get(self.index);
+        if self.route.as_ref() != route {
+            self.route = route.cloned();
+            let secs = state.config.limits.signaling_resume_secs;
+            self.resume_until = Instant::now() + Duration::from_secs(secs as u64);
+        }
+    }
+    /// Decides whether a datagram may open a session. An error names the metric to count.
+    fn admit(
+        &self,
+        s: &RuntimeState,
+        r: &Udp,
+        ip: Ipv4Addr,
+        data: &[u8],
+    ) -> Result<Admission, &'static str> {
+        if r.validate_raknet_magic && !valid_magic(data) {
+            return Err("raknet");
+        }
+        let name = if r.validate_stun {
+            stun::binding_request(data).ok_or("stun")?
+        } else {
+            &[]
+        };
+        let l = &s.config.limits;
+        let (mut share, mut ticket, mut trial) = (Share::Of(Owner::Address(ip)), None, None);
+        if let Some(wanted) = &r.require_signaling {
+            let mut routes = s.config.signaling_routes.iter();
+            let route = routes
+                .position(|x| x.name == *wanted)
+                .ok_or("signaling_grant")?;
+            ticket = self.app.grants.find(route, name, l);
+            match &ticket {
+                // The source of a datagram can be forged, so the join decides who pays.
+                Some(ticket) => share = Share::Of(ticket.owner()),
+                None if Instant::now() < self.resume_until => {
+                    share = Share::Trial(ip);
+                    trial = Some(Trial {
+                        route,
+                        name: name.to_vec(),
+                        checks: [None; 4],
+                    });
+                }
+                None => return Err("signaling_grant"),
+            }
+        }
+        let permit = Quota::reserve(&self.app, share, l).ok_or("udp_limit")?;
+        Ok(Admission {
+            permit,
+            ticket,
+            trial,
+        })
+    }
     async fn forward(&mut self, peer: SocketAddrV4, dst: Ipv4Addr, data: &[u8]) -> Result<()> {
         let state = self.app.state.load_full();
         let r = &state.config.udp_routes[self.index];
@@ -184,17 +353,12 @@ impl Listener {
             }
             return Ok(());
         }
-        if r.validate_raknet_magic && !valid_magic(data) {
-            self.app.metrics.drop_one("raknet");
-            return Ok(());
-        }
-        if r.validate_stun && !stun::valid_binding_request(data) {
-            self.app.metrics.drop_one("stun");
-            return Ok(());
-        }
-        let Some(permit) = Quota::reserve(&self.app, ip, &state.config.limits) else {
-            self.app.metrics.drop_one("udp_limit");
-            return Ok(());
+        let admission = match self.admit(&state, r, ip, data) {
+            Ok(admission) => admission,
+            Err(reason) => {
+                self.app.metrics.drop_one(reason);
+                return Ok(());
+            }
         };
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
         socket.connect(r.target).await?;
@@ -205,7 +369,8 @@ impl Listener {
             route: r.clone(),
             peer,
             dst,
-            _permit: permit,
+            opened: Instant::now(),
+            admission: Mutex::new(admission),
         });
         session.send(data, true, local).await?;
         let previous = self.sessions.insert((peer, dst), session.clone());
@@ -222,18 +387,26 @@ impl Listener {
     }
 }
 pub async fn listen(app: Arc<App>, front: UdpSocket, index: usize) -> Result<()> {
+    let mut updates = app.reloaded.subscribe();
     let mut l = Listener {
         app,
         front: Arc::new(front),
         index,
+        route: None,
+        resume_until: Instant::now(),
         sessions: HashMap::new(),
         jobs: JoinSet::new(),
     };
+    l.update();
     let mut buf = [0; 2049];
     loop {
         tokio::select! {
             biased;
             _ = l.app.stop.cancelled() => return Ok(()),
+            changed = updates.changed() => {
+                changed?;
+                l.update();
+            }
             Some(done) = l.jobs.join_next() => {
                 let removed = l.sessions.remove(&done?);
                 debug_assert!(removed.is_some());

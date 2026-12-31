@@ -9,6 +9,8 @@ pub mod blocklist;
 pub mod config;
 pub mod feeds;
 pub mod geoip;
+mod grants;
+mod http;
 pub mod mc_protocol;
 pub mod metrics;
 pub mod ppv2;
@@ -108,6 +110,7 @@ pub struct App {
     pub active: Counts,
     handshakes: Counts,
     signaling: Counts,
+    grants: grants::Grants,
     rates: parking_lot::Mutex<Rates>,
     udp: udp_proxy::Quota,
     metrics: metrics::Metrics,
@@ -143,6 +146,7 @@ impl App {
             active: Counts::default(),
             handshakes: Counts::default(),
             signaling: Counts::default(),
+            grants: Default::default(),
             rates,
             udp: Default::default(),
             metrics: Default::default(),
@@ -208,6 +212,7 @@ impl App {
             }
         }
         self.state.store(Arc::new(next));
+        self.grants.shrink(&self.state.load().config.limits);
         drop(reports);
         self.reloaded.send_replace(());
         tracing::info!("configuration reloaded");

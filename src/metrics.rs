@@ -55,6 +55,7 @@ async fn handle(app: &App, mut s: TcpStream) -> Result<()> {
     writeln!(body, "mc_proxy_active_tcp {}", app.active.total())?;
     writeln!(body, "mc_proxy_active_udp {}", app.udp.total())?;
     writeln!(body, "mc_proxy_active_signaling {}", app.signaling.total())?;
+    writeln!(body, "mc_proxy_signaling_grants {}", app.grants.total())?;
     writeln!(body, "mc_proxy_active_bans {bans}")?;
     writeln!(body, "mc_proxy_external_ranges {}", state.external.len())?;
     for (k, v) in app.metrics.0.lock().iter() {

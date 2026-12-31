@@ -1,6 +1,6 @@
 # NETHERNET-PLAN.md — NetherNet Support Design for `mc-proxy`
 
-> **Status:** Phase 1 is implemented for `builtin` signaling without a TLS certificate. Phases 2 to 4 are not started. Where the text below differs from [Phase 1 Results](#phase-1-results), the results apply.
+> **Status:** Phase 1 and the ICE-name gate from Phase 2 are implemented for `builtin` signaling without a TLS certificate. Phases 3 and 4 are not started. Where the text below differs from [Phase 1 Results](#phase-1-results) or [Phase 2 Results](#phase-2-results), the results apply.
 > **Target Repository:** `mc-proxy` (Rust/`tokio` IPv4 stealth L4/L7 reverse proxy, branch `t3/review-handoff`).
 > **Engineering Constraints:** Preserve [docs/HANDOFF.md](HANDOFF.md) Power of 10 rules (no `unsafe`, no recursion, fixed stack buffers on the hot path, bounded maps, ≤60-line functions, zero-warning `clippy`, static `musl` distroless `FROM scratch` image with no OpenSSL).
 
@@ -25,6 +25,47 @@ Checked on 2026-12-31 against Geyser 2.13.0 build 1360 (`2dd8024`), CloudburstMC
 | `203.0.113.10` as the example address | Geyser refuses to start signaling with documentation addresses. |
 | `mtu: 1360` in the NetherNet config | The option affects only RakNet. |
 | `node-nethernet` can verify the server identity | Not with Geyser. It expects `cpk` as a JSON Web Key, and Geyser sends base64 DER. The test used a patched copy. |
+
+## Phase 2 Results
+
+Checked on 2026-12-31 with the same versions and topology as Phase 1. Again, no retail client was available.
+
+**Built:** `require_signaling` on a UDP route, which matches the STUN `USERNAME` against joins the backend has answered (`src/grants.rs`), and a relay that frames every HTTP message (`src/http.rs`). README.md describes the behavior and limits.
+
+**Not built:** the IP-based gate, SNI parsing, stricter `Host` checks and filtering inside open sessions.
+
+| Live check | Result |
+| --- | --- |
+| Three clients joining from one address, two of them in game | All connected. |
+| 600 forged checks per second from 2,000 addresses, gate off | All 4,096 sessions in use. A new join failed. |
+| The same flood, gate on | No session opened. A player in game was unaffected and a new player joined. |
+| A real player's `USERNAME` replayed from 2,000 addresses | 16 sessions, all charged to that player's address. The player stayed in game. Another join from the same address failed. |
+| Client port and IP address changed in game | Play resumed. |
+| Proxy restarted in game | Play resumed, with a pause of a few seconds. |
+| UDP route changed by a reload in game, twice | Play resumed both times. |
+| Proxy restarted with `signaling_resume_secs = 0` | The player was disconnected after about 27 seconds. |
+| Proxy restarted during the flood | The player resumed and a new player joined. This is not guaranteed, because the flood competes for the 1,024 trial slots. |
+
+**Findings:**
+
+| Plan | Finding |
+| --- | --- |
+| Inspect only the first request | Not enough. A keep-alive connection can carry several joins, and Geyser may answer pipelined requests out of order. The proxy forwards one request at a time so that each answer pairs with its own offer. |
+| Gate by IP, with ICE names as an extra | Names alone are enough, and they survive an address change. The signaling address is used only to charge the session. |
+| Restart not mentioned | A strict gate disconnects everyone on a restart. Geyser does not answer a check with a wrong password, so a STUN success response shows that a trial session is real. It says nothing about the source address. See [Review Fixes](#review-fixes). |
+| File descriptors not mentioned | Each session uses one. With a limit of 1,024 a flood on an ungated route exhausted them, and the metrics and admin sockets stopped accepting. `docker-compose.yml` sets 65,535. Keep that in any other deployment. |
+
+### Review Fixes
+
+A review of Phase 2 led to these changes, checked on 2026-12-31 with the same versions and topology and a client built on Geyser's transport and protocol libraries.
+
+| Problem | Result |
+| --- | --- |
+| During the resume window, a valid check sent from a forged address counted against that address | Reproduced live. After a restart, a player's check replayed from another address locked that address out. Trials and resumed joins no longer count against any address, and in the same test the player at that address joined. |
+| Any data from the backend confirmed a trial | Only a success response to one of the trial's own checks does. |
+| HTTP forms that two parsers could read differently | Checked against the Netty 4.1.139 HTTP classes in Geyser. It refuses form feeds and other control characters in headers, and chunked HTTP/1.0, so these could not hide a request. The proxy now refuses them too. |
+| `Expect` with an unknown value | Netty answers 417 and then reads the body as a new request. The proxy refuses it. |
+| Proxy restarted in game | Play resumed after 5.5 seconds, and another player joined. |
 
 ---
 

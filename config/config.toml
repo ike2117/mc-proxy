@@ -51,12 +51,20 @@ login_burst = 5
 username_login_per_60s = 5
 username_login_burst = 8
 # NetherNet signaling, per IP except for max_signaling_connections. A join or a server
-# list refresh takes several connections because clients try HTTPS first.
+# list refresh takes several connections because clients try HTTPS first. The rate counts
+# connections and every further request on them.
 signaling_timeout_ms = 3000
 signaling_per_10s = 20
 signaling_burst = 30
 max_signaling_connections = 1024
 max_signaling_per_ip = 8
+# A join answered by Geyser may open UDP sessions for this long. See require_signaling below.
+signaling_grant_ttl_secs = 60
+max_signaling_grants = 4096
+max_signaling_grants_per_ip = 16
+# After a proxy restart, players already in game may resume for this long. 0 disables it.
+# Resumed players do not count against the per-IP limits. See "The signaling gate" in README.md.
+signaling_resume_secs = 30
 
 # proxy_protocol must match the backend. A mismatch breaks every join.
 #   true:  Paper with proxies.proxy-protocol: true, or Velocity with haproxy-protocol = true
@@ -98,6 +106,7 @@ proxy_protocol = true # Geyser: advanced.bedrock.webrtc-proxy-protocol-relays
 proxy_protocol_per_packet = true # Survives a lost first packet and a Geyser restart
 require_active_tcp = false
 validate_stun = true # Only an ICE check may open a session
+require_signaling = "bedrock-signaling" # Only for a join seen on that route. Not for nxs or hybrid
 
 # Optional UDP route for Voice Chat mods
 

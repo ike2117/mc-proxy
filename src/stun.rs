@@ -3,40 +3,60 @@
 
 const HEADER: usize = 20;
 const BINDING_REQUEST: [u8; 2] = [0, 1];
+const BINDING_SUCCESS: [u8; 2] = [1, 1];
 const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
 const USERNAME: u16 = 0x0006;
 const MESSAGE_INTEGRITY: u16 = 0x0008;
 // ICE requests carry about eight attributes.
 const MAX_ATTRIBUTES: usize = 32;
+// Two ICE fragments of at most 256 characters each, and the colon between them.
+const MAX_USERNAME: usize = 513;
 
-/// Checks the form only. The proxy does not hold the ICE password, so a forged
-/// request passes here and fails at the backend.
-pub fn valid_binding_request(data: &[u8]) -> bool {
-    let Some((header, mut rest)) = data.split_at_checked(HEADER) else {
-        return false;
-    };
+/// The random number that ties a response to its request.
+pub type Transaction = [u8; 12];
+
+/// Returns the username of a well-formed request. Checks the form only. The proxy does not
+/// hold the ICE password, so a forged request passes here and fails at the backend.
+pub fn binding_request(data: &[u8]) -> Option<&[u8]> {
+    let (header, mut rest) = data.split_at_checked(HEADER)?;
     let size = usize::from(u16::from_be_bytes([header[2], header[3]]));
     if header[..2] != BINDING_REQUEST || header[4..8] != COOKIE || size != rest.len() {
-        return false;
+        return None;
     }
-    let (mut username, mut integrity) = (false, false);
+    let (mut username, mut integrity) = (None, false);
     for _ in 0..MAX_ATTRIBUTES {
         if rest.is_empty() {
-            return username && integrity;
+            // ICE joins the server and client fragments with a colon.
+            return username.filter(|v: &&[u8]| integrity && v.contains(&b':'));
         }
-        let Some((kind, value, next)) = attribute(rest) else {
-            return false;
-        };
+        let (kind, value, next) = attribute(rest)?;
         debug_assert!(next.len() < rest.len());
         match kind {
-            // ICE joins the server and client fragments with a colon.
-            USERNAME => username = value.contains(&b':'),
+            // Parsers disagree on which of two counts.
+            USERNAME if username.is_some() || value.len() > MAX_USERNAME => return None,
+            USERNAME => username = Some(value),
             MESSAGE_INTEGRITY => integrity = value.len() == 20,
             _ => {}
         }
         rest = next;
     }
-    false
+    None
+}
+fn transaction(data: &[u8], kind: [u8; 2]) -> Option<Transaction> {
+    let (header, rest) = data.split_first_chunk::<HEADER>()?;
+    let size = usize::from(u16::from_be_bytes([header[2], header[3]]));
+    if header[..2] != kind || header[4..8] != COOKIE || size != rest.len() {
+        return None;
+    }
+    header.last_chunk().copied()
+}
+pub(crate) fn requested(data: &[u8]) -> Option<Transaction> {
+    transaction(data, BINDING_REQUEST)
+}
+/// Returns the transaction that a success response answers. A backend sends one only for a
+/// request whose password it could verify.
+pub(crate) fn confirmed(data: &[u8]) -> Option<Transaction> {
+    transaction(data, BINDING_SUCCESS)
 }
 /// Splits off one attribute with its padding to a four-byte boundary.
 fn attribute(data: &[u8]) -> Option<(u16, &[u8], &[u8])> {
@@ -54,6 +74,9 @@ fn attribute(data: &[u8]) -> Option<(u16, &[u8], &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn valid_binding_request(data: &[u8]) -> bool {
+        binding_request(data).is_some()
+    }
     fn request(attributes: &[(u16, &[u8])]) -> Vec<u8> {
         let mut v = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
         v.extend([7; 12]);
@@ -78,7 +101,7 @@ mod tests {
             (8, &mac),
             (0x8028, &[3; 4]),
         ]);
-        assert!(valid_binding_request(&good));
+        assert_eq!(binding_request(&good), Some(&b"wxyz1:abcd"[..]));
         for n in 0..good.len() {
             assert!(!valid_binding_request(&good[..n]), "accepted {n} bytes");
         }
@@ -95,14 +118,31 @@ mod tests {
             vec![(8, &mac[..])],
             vec![(6, &user[..4]), (8, &mac)],
             vec![(6, user), (8, &mac[..19])],
+            vec![(6, user), (6, user), (8, &mac)],
         ] {
             assert!(!valid_binding_request(&request(&attributes)));
         }
         let mut overrun = good.clone();
         overrun[22..24].copy_from_slice(&u16::MAX.to_be_bytes());
         assert!(!valid_binding_request(&overrun));
+        let name = |n: usize| [&[b'a'; 256][..], b":", &vec![b'b'; n]].concat();
+        for (size, expected) in [(256, true), (257, false), (1500, false)] {
+            let long = request(&[(6, &name(size)), (8, &mac)]);
+            assert_eq!(valid_binding_request(&long), expected);
+        }
         // RakNet and DTLS never open a session.
         assert!(!valid_binding_request(&[5; 64]) && !valid_binding_request(&[22; 64]));
+    }
+    #[test]
+    fn responses_name_their_request() {
+        let mut data = request(&[(8, &[1; 20])]);
+        assert_eq!((requested(&data), confirmed(&data)), (Some([7; 12]), None));
+        data[..2].copy_from_slice(&BINDING_SUCCESS);
+        assert_eq!((requested(&data), confirmed(&data)), (None, Some([7; 12])));
+        // An error response, which needs no password, confirms nothing.
+        data[1] = 0x11;
+        assert_eq!(confirmed(&data), None);
+        assert_eq!(confirmed(&data[..19]), None);
     }
     #[test]
     fn attribute_walk_is_bounded() {

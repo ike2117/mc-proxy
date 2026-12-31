@@ -882,10 +882,11 @@ async fn signaling_replays_with_ppv2_and_keeps_the_connection() -> Result<()> {
     timeout(WAIT, b.read_exact(&mut out)).await??;
     check_header(&out, c.local_addr()?, addr, 17);
     assert_eq!(&out[28..], JOIN);
-    b.write_all(b"motd").await?;
-    let mut reply = [0; 4];
+    let motd = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nmotd";
+    b.write_all(motd).await?;
+    let mut reply = vec![0; motd.len()];
     timeout(WAIT, c.read_exact(&mut reply)).await??;
-    assert_eq!(&reply, b"motd");
+    assert_eq!(reply, motd);
     // The offer follows on the same connection without a second header.
     c.write_all(OFFER).await?;
     let mut out = vec![0; OFFER.len()];
@@ -893,11 +894,16 @@ async fn signaling_replays_with_ppv2_and_keeps_the_connection() -> Result<()> {
     assert_eq!(out, OFFER);
     let status = client(&s.sock, Request::Status).await?;
     assert_eq!(status["data"]["active_signaling"], 1);
-    // One connection cannot send joins without end.
-    c.write_all(&[b'x'; 64 * 1024]).await?;
+    // The next request waits for the answer. Garbage then ends the connection, without a
+    // ban because the client may be a player.
+    c.write_all(b"GET /admin HTTP/1.1\r\n\r\n").await?;
+    assert!(timeout(QUIET, b.read(&mut [0])).await.is_err());
+    b.write_all(b"HTTP/1.1 403 No\r\nContent-Length: 0\r\n\r\n")
+        .await?;
     let mut rest = Vec::new();
-    timeout(WAIT, b.read_to_end(&mut rest)).await??;
-    assert_eq!(rest.len(), 64 * 1024 - OFFER.len());
+    timeout(WAIT, c.read_to_end(&mut rest)).await??;
+    assert!(rest.starts_with(b"HTTP/1.1 403"));
+    assert_eq!(timeout(WAIT, b.read(&mut [0])).await??, 0);
     assert_eq!(s.fw.active_ban_count().await?, 0);
     s.close().await
 }
@@ -1038,4 +1044,519 @@ async fn stun_route_forwards_only_ice_sessions() -> Result<()> {
     fs::write(&s.path, both)?;
     assert!(s.app.reload().await.is_err());
     s.close().await
+}
+
+/// A Binding Request as ICE sends it, with the given username.
+fn check(name: &str) -> Vec<u8> {
+    let mut v = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
+    v.extend([7; 12]);
+    v.extend([0, 6, 0, name.len() as u8]);
+    v.extend(name.as_bytes());
+    v.resize(v.len().next_multiple_of(4), 0);
+    v.extend([0, 8, 0, 20]);
+    v.extend([9; 20]);
+    v[3] = (v.len() - 20) as u8;
+    v
+}
+/// The answer of a backend that could verify the check.
+fn success(check: &[u8]) -> Vec<u8> {
+    [&[1, 1, 0, 0], &check[4..20]].concat()
+}
+fn post(body: &str) -> Vec<u8> {
+    let size = body.len();
+    format!("POST /v1/join/1 HTTP/1.1\r\nHost: a\r\nContent-Length: {size}\r\n\r\n{body}").into()
+}
+fn answer(status: &str, body: &str) -> Vec<u8> {
+    let size = body.len();
+    format!("HTTP/1.1 {status}\r\ncontent-length: {size}\r\n\r\n{body}").into()
+}
+fn sdp(ufrag: &str) -> String {
+    format!("v=0\r\nm=application 9\r\na=ice-ufrag:{ufrag}\r\na=ice-pwd:secret\r\n")
+}
+/// A proxy whose Bedrock UDP route requires signaling, with a mock Geyser on both planes.
+struct Gate {
+    s: Server,
+    signaling: SocketAddr,
+    media: SocketAddr,
+    tcp: TcpListener,
+    udp: UdpSocket,
+}
+impl Gate {
+    async fn run(limits: &str) -> Result<Self> {
+        let udp = UdpSocket::bind(LOCAL).await?;
+        let media = UdpSocket::bind(LOCAL).await?.local_addr()?;
+        let (s, signaling, tcp) = signaling(&format!(
+            "[limits]\n{limits}\n[[udp_routes]]\nname='media'\nlisten_addr='{media}'\ntarget='{}'\nproxy_protocol=true\nproxy_protocol_per_packet=true\nrequire_active_tcp=false\nvalidate_stun=true\nrequire_signaling='bedrock'",
+            udp.local_addr()?
+        ))
+        .await?;
+        Ok(Self {
+            s,
+            signaling,
+            media,
+            tcp,
+            udp,
+        })
+    }
+    async fn connect(&self, ip: &str) -> Result<TcpStream> {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.bind(format!("{ip}:0").parse()?)?;
+        Ok(socket.connect(self.signaling).await?)
+    }
+    /// Takes the connection that the proxy opened, and the PPv2 header.
+    async fn accept(&self) -> Result<TcpStream> {
+        let (mut b, _) = timeout(WAIT, self.tcp.accept()).await??;
+        timeout(WAIT, b.read_exact(&mut [0; 28])).await??;
+        Ok(b)
+    }
+    /// Joins from the address and leaves a grant for "serv:client".
+    async fn join(&self, ip: &str, server: &str, client: &str) -> Result<()> {
+        let mut c = self.connect(ip).await?;
+        let offer = post(&sdp(client));
+        c.write_all(&offer).await?;
+        let mut b = self.accept().await?;
+        exact(&mut b, &offer).await?;
+        let reply = answer("200 OK", &sdp(server));
+        b.write_all(&reply).await?;
+        exact(&mut c, &reply).await
+    }
+    async fn sender(&self, ip: &str) -> Result<UdpSocket> {
+        let u = UdpSocket::bind(format!("{ip}:0")).await?;
+        u.connect(self.media).await?;
+        Ok(u)
+    }
+    /// Returns the proxy's socket for this sender if the datagram arrived.
+    async fn arrives(&self, from: &UdpSocket, data: &[u8]) -> Result<Option<SocketAddr>> {
+        from.send(data).await?;
+        let mut buf = [0; 256];
+        let Ok(got) = timeout(QUIET, self.udp.recv_from(&mut buf)).await else {
+            return Ok(None);
+        };
+        let (n, relay) = got?;
+        assert_eq!(&buf[24..26], &from.local_addr()?.port().to_be_bytes());
+        assert_eq!(&buf[28..n], data);
+        Ok(Some(relay))
+    }
+    /// Sends a check that the mock Geyser verifies, and returns whether the answer came back.
+    async fn verified(&self, from: &UdpSocket, name: &str) -> Result<bool> {
+        let data = check(name);
+        let Some(relay) = self.arrives(from, &data).await? else {
+            return Ok(false);
+        };
+        self.udp.send_to(&success(&data), relay).await?;
+        Ok(timeout(QUIET, from.recv(&mut [0; 64])).await.is_ok())
+    }
+    async fn sessions(&self) -> Result<u64> {
+        let status = client(&self.s.sock, Request::Status).await?;
+        Ok(status["data"]["active_udp"].as_u64().unwrap_or(u64::MAX))
+    }
+}
+async fn exact(s: &mut TcpStream, expected: &[u8]) -> Result<()> {
+    let mut out = vec![0; expected.len()];
+    timeout(WAIT, s.read_exact(&mut out)).await??;
+    assert_eq!(out, expected);
+    Ok(())
+}
+const STRICT: &str = "signaling_resume_secs=0";
+#[tokio::test]
+async fn only_a_join_opens_a_gated_session() -> Result<()> {
+    let g = Gate::run(STRICT).await?;
+    let player = g.sender("127.0.0.1").await?;
+    assert!(g.arrives(&player, &check("serv:clie")).await?.is_none());
+    g.join("127.0.0.1", "serv", "clie").await?;
+    // The address that signaled is no pass, and both names must match in order.
+    for forged in ["serv:xxxx", "xxxx:clie", "clie:serv", "serv:clie1", "serv:"] {
+        assert!(g.arrives(&player, &check(forged)).await?.is_none());
+    }
+    assert!(g.arrives(&player, &[22, 254, 253]).await?.is_none());
+    assert_eq!(g.sessions().await?, 0);
+    let relay = g.arrives(&player, &check("serv:clie")).await?;
+    assert!(relay.is_some());
+    // DTLS and later checks flow both ways.
+    for data in [&[22, 254, 253][..], &check("serv:clie")] {
+        assert_eq!(g.arrives(&player, data).await?, relay);
+    }
+    if let Some(relay) = relay {
+        g.udp.send_to(b"raw", relay).await?;
+        assert_eq!(timeout(WAIT, player.recv(&mut [0; 9])).await??, 3);
+    }
+    // A new client port, or a UDP address other than the TCP one, belongs to the same join.
+    for ip in ["127.0.0.1", "127.0.0.9"] {
+        let moved = g.sender(ip).await?;
+        let next = g.arrives(&moved, &check("serv:clie")).await?;
+        assert!(next.is_some() && next != relay);
+    }
+    assert_eq!(g.s.fw.active_ban_count().await?, 0);
+    g.s.close().await
+}
+#[tokio::test]
+async fn sessions_count_against_the_address_that_signaled() -> Result<()> {
+    let g = Gate::run("signaling_resume_secs=0\nmax_udp_sessions_per_ip=2").await?;
+    g.join("127.0.0.1", "serv", "evil").await?;
+    let mut open = Vec::new();
+    // One join replayed from many forged sources gets no more than its owner's share.
+    for i in 10..20 {
+        let u = g.sender(&format!("127.0.0.{i}")).await?;
+        open.push(g.arrives(&u, &check("serv:evil")).await?.is_some());
+    }
+    assert_eq!(open.iter().filter(|o| **o).count(), 2);
+    // Those sources used up nothing of a player at one of these addresses.
+    g.join("127.0.0.10", "serv", "good").await?;
+    let u = g.sender("127.0.0.10").await?;
+    assert!(g.arrives(&u, &check("serv:good")).await?.is_some());
+    g.s.close().await
+}
+#[tokio::test]
+async fn joins_survive_fragments_keep_alive_and_chunks() -> Result<()> {
+    let g = Gate::run(STRICT).await?;
+    let mut c = g.connect("127.0.0.1").await?;
+    c.set_nodelay(true)?;
+    c.write_all(JOIN).await?;
+    let mut b = g.accept().await?;
+    b.set_nodelay(true)?;
+    exact(&mut b, JOIN).await?;
+    let motd = answer("200 OK", "{\"a\":\"a=ice-ufrag:motd\"}");
+    b.write_all(&motd).await?;
+    exact(&mut c, &motd).await?;
+    // The offer arrives byte by byte and the answer in pieces.
+    let offer = post(&sdp("one1"));
+    for byte in &offer {
+        c.write_all(&[*byte]).await?;
+        tokio::task::yield_now().await;
+    }
+    exact(&mut b, &offer).await?;
+    let reply = answer("200 OK", &sdp("serv"));
+    for part in reply.chunks(7) {
+        b.write_all(part).await?;
+        sleep(Duration::from_millis(1)).await;
+    }
+    exact(&mut c, &reply).await?;
+    // The client holds the body back until it sees "100 Continue", and then chunks it.
+    let head =
+        b"POST /v1/join/1 HTTP/1.1\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n";
+    c.write_all(head).await?;
+    exact(&mut b, head).await?;
+    let interim = b"HTTP/1.1 100 Continue\r\n\r\n";
+    b.write_all(interim).await?;
+    exact(&mut c, interim).await?;
+    let body = sdp("two2");
+    let (x, y) = body.split_at(25);
+    let chunks = format!("{:x}\r\n{x}\r\n{:X}\r\n{y}\r\n0\r\n\r\n", x.len(), y.len());
+    c.write_all(chunks.as_bytes()).await?;
+    exact(&mut b, chunks.as_bytes()).await?;
+    b.write_all(&reply).await?;
+    exact(&mut c, &reply).await?;
+    let player = g.sender("127.0.0.1").await?;
+    assert!(g.arrives(&player, &check("serv:one1")).await?.is_some());
+    let player = g.sender("127.0.0.1").await?;
+    assert!(g.arrives(&player, &check("serv:two2")).await?.is_some());
+    g.s.close().await
+}
+#[tokio::test]
+async fn pipelined_joins_pair_with_their_own_answers() -> Result<()> {
+    let g = Gate::run(STRICT).await?;
+    let mut c = g.connect("127.0.0.1").await?;
+    let (first, second) = (post(&sdp("aaaa")), post(&sdp("bbbb")));
+    c.write_all(&[&first[..], &second, JOIN].concat()).await?;
+    let mut b = g.accept().await?;
+    exact(&mut b, &first).await?;
+    // Nothing else reaches the backend before it answers.
+    assert!(timeout(QUIET, b.read(&mut [0])).await.is_err());
+    let refusal = answer("403 Forbidden", &sdp("sss1"));
+    b.write_all(&refusal).await?;
+    exact(&mut b, &second).await?;
+    let accepted = answer("200 OK", &sdp("sss2"));
+    b.write_all(&accepted).await?;
+    exact(&mut b, JOIN).await?;
+    exact(&mut c, &[refusal, accepted].concat()).await?;
+    let u = g.sender("127.0.0.1").await?;
+    // A refused join grants nothing, and neither do mixed pairs.
+    for name in ["sss1:aaaa", "sss1:bbbb", "sss2:aaaa"] {
+        assert!(g.arrives(&u, &check(name)).await?.is_none(), "{name}");
+    }
+    assert!(g.arrives(&u, &check("sss2:bbbb")).await?.is_some());
+    // An answer that nobody asked for ends the connection.
+    let status = answer("200 OK", "{}");
+    b.write_all(&[&status[..], b"HTTP/1.1 200"].concat())
+        .await?;
+    exact(&mut c, &status).await?;
+    assert_eq!(timeout(WAIT, c.read(&mut [0])).await??, 0);
+    g.s.close().await
+}
+#[tokio::test]
+async fn ambiguous_requests_never_reach_the_backend() -> Result<()> {
+    let g = Gate::run(STRICT).await?;
+    for headers in [
+        "Content-Length: 3\r\nContent-Length: 30",
+        "Content-Length: 3\r\nTransfer-Encoding: chunked",
+        "Transfer-Encoding: xchunked",
+        "Content-Length: 3\nX: a",
+        "Content-Length: \u{c}3",
+        "Transfer-Encoding: chunked\u{b}",
+        "Expect: other\r\nContent-Length: 3",
+        "X: a\r\n Content-Length: 3",
+    ] {
+        let raw = format!("POST /v1/join/1 HTTP/1.1\r\n{headers}\r\n\r\nv=0");
+        assert!(!refused(&g.s, g.signaling, &g.tcp, raw.as_bytes()).await?);
+    }
+    for line in [
+        "POST /v1/join/1 HTTP/1.0\r\nTransfer-Encoding: chunked",
+        "POST /v1/join/ HTTP/1.1",
+        "POST /v1/join/../../x HTTP/1.1",
+        "GET /v1/join garbage",
+    ] {
+        let raw = format!("{line}\r\n\r\n");
+        assert!(!refused(&g.s, g.signaling, &g.tcp, raw.as_bytes()).await?);
+    }
+    // Geyser takes at most 8 KiB.
+    let raw = post(&"x".repeat(8193));
+    assert!(!refused(&g.s, g.signaling, &g.tcp, &raw).await?);
+    // Without a declared size, the rest of a larger offer is not forwarded.
+    let mut c = g.connect("127.0.0.1").await?;
+    let head = "POST /v1/join/1 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2100\r\n";
+    c.write_all(&[head.as_bytes(), &[b'x'; 0x2100]].concat())
+        .await?;
+    let mut b = g.accept().await?;
+    let mut sent = Vec::new();
+    timeout(WAIT, b.read_to_end(&mut sent)).await??;
+    assert!(sent.len() <= head.len() + 8192);
+    g.s.close().await
+}
+#[tokio::test]
+async fn players_in_game_resume_after_a_restart() -> Result<()> {
+    let g = Gate::run("signaling_resume_secs=1\nmax_udp_sessions=8").await?;
+    let player = g.sender("127.0.0.1").await?;
+    // Nothing but a check can start a trial, and the backend decides what becomes of it.
+    assert!(g.arrives(&player, &[22, 254, 253]).await?.is_none());
+    let relay = g.arrives(&player, &check("serv:clie")).await?;
+    assert!(relay.is_some());
+    assert!(g.verified(&player, "serv:clie").await?);
+    // Forged checks get a quarter of the table and the backend never answers them.
+    let mut open = 0;
+    for i in 10..20 {
+        let u = g.sender(&format!("127.0.0.{i}")).await?;
+        open += usize::from(
+            g.arrives(&u, &check(&format!("fake:{i}00")))
+                .await?
+                .is_some(),
+        );
+    }
+    assert_eq!((open, g.sessions().await?), (2, 3));
+    // A verified player is as good as a new join, also once the window has closed.
+    sleep(Duration::from_secs(1)).await;
+    let moved = g.sender("127.0.0.1").await?;
+    assert!(g.arrives(&moved, &check("serv:clie")).await?.is_some());
+    assert!(g.arrives(&moved, &check("serv:clie")).await?.is_some());
+    let late = g.sender("127.0.0.1").await?;
+    assert!(g.arrives(&late, &check("late:late")).await?.is_none());
+    // Trials end on their own. The player's sessions stay.
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!(g.sessions().await?, 2);
+    g.s.close().await
+}
+#[tokio::test]
+async fn gate_reload_and_validation() -> Result<()> {
+    let g = Gate::run(STRICT).await?;
+    let raw = fs::read_to_string(&g.s.path)?;
+    g.join("127.0.0.1", "serv", "clie").await?;
+    let player = g.sender("127.0.0.1").await?;
+    let relay = g.arrives(&player, &check("serv:clie")).await?;
+    assert!(relay.is_some());
+    for (from, to) in [
+        ("require_signaling='bedrock'", "require_signaling='other'"),
+        ("name='bedrock'", "name='renamed'"),
+        ("validate_stun=true", "validate_stun=false"),
+        ("require_active_tcp=false", "require_active_tcp=true"),
+        (STRICT, "signaling_resume_secs=301"),
+        (STRICT, "max_signaling_grants=65537"),
+        (STRICT, "max_signaling_grants_per_ip=0"),
+    ] {
+        fs::write(&g.s.path, raw.replace(from, to))?;
+        assert!(g.s.app.reload().await.is_err(), "{to}");
+    }
+    // A reload that leaves the route alone keeps the session.
+    fs::write(
+        &g.s.path,
+        raw.replace(STRICT, "signaling_resume_secs=0\nlogin_burst=6"),
+    )?;
+    g.s.app.reload().await?;
+    assert_eq!(g.arrives(&player, &[22]).await?, relay);
+    // Opening the gate ends it. Closing the gate again keeps the joins seen meanwhile.
+    let open = raw.replace("require_signaling='bedrock'", "");
+    let other = g.sender("127.0.0.1").await?;
+    for (config, expected) in [(&open, true), (&raw, false)] {
+        fs::write(&g.s.path, config)?;
+        g.s.app.reload().await?;
+        sleep(QUIET).await;
+        assert_eq!(g.sessions().await?, 0);
+        assert_eq!(
+            g.arrives(&other, &check("none:none")).await?.is_some(),
+            expected
+        );
+    }
+    assert!(g.arrives(&player, &check("serv:clie")).await?.is_some());
+    g.s.close().await
+}
+#[tokio::test]
+async fn forged_checks_use_up_nothing_of_the_address_they_name() -> Result<()> {
+    let g = Gate::run("signaling_resume_secs=60\nmax_udp_sessions_per_ip=2").await?;
+    // Every source port of the victim's address looks like another trial.
+    let mut open = 0;
+    for i in 10..15 {
+        let u = g.sender("127.0.0.1").await?;
+        open += usize::from(
+            g.arrives(&u, &check(&format!("fake:{i}00")))
+                .await?
+                .is_some(),
+        );
+    }
+    assert_eq!(open, 2);
+    g.join("127.0.0.1", "serv", "good").await?;
+    for _ in 0..2 {
+        let player = g.sender("127.0.0.1").await?;
+        assert!(g.arrives(&player, &check("serv:good")).await?.is_some());
+    }
+    g.s.close().await
+}
+#[tokio::test]
+async fn a_resumed_join_pays_for_itself() -> Result<()> {
+    let g = Gate::run("signaling_resume_secs=60\nmax_udp_sessions_per_ip=2").await?;
+    // The attacker is in game, so the check is valid, but its source is the victim's address.
+    let forged = g.sender("127.0.0.1").await?;
+    assert!(g.verified(&forged, "serv:evil").await?);
+    let mut open = 1;
+    for i in 10..15 {
+        let u = g.sender(&format!("127.0.0.{i}")).await?;
+        open += usize::from(g.arrives(&u, &check("serv:evil")).await?.is_some());
+    }
+    assert_eq!((open, g.sessions().await?), (2, 2));
+    // Nothing of this counts against the victim.
+    g.join("127.0.0.1", "serv", "good").await?;
+    for _ in 0..2 {
+        let player = g.sender("127.0.0.1").await?;
+        assert!(g.arrives(&player, &check("serv:good")).await?.is_some());
+    }
+    g.s.close().await
+}
+#[tokio::test]
+async fn only_an_answer_to_the_check_confirms_a_trial() -> Result<()> {
+    let g = Gate::run("signaling_resume_secs=1\nmax_udp_sessions=4").await?;
+    let fake = g.sender("127.0.0.1").await?;
+    let data = check("fake:name");
+    let relay = g.arrives(&fake, &data).await?;
+    assert!(relay.is_some());
+    let mut other = success(&data);
+    other[19] ^= 1;
+    let mut error = success(&data);
+    error[1] = 0x11;
+    for stray in [&b"\x17\xfe\xfdgame data"[..], &other, &error, &data] {
+        if let Some(relay) = relay {
+            g.udp.send_to(stray, relay).await?;
+        }
+        assert!(timeout(QUIET, fake.recv(&mut [0; 64])).await.is_err());
+    }
+    // A later check counts as well, and confirming works while the table is full.
+    let mut open = Vec::new();
+    for name in ["aaaa", "bbbb", "cccc"] {
+        g.join("127.0.0.2", "serv", name).await?;
+        let u = g.sender("127.0.0.2").await?;
+        assert!(g
+            .arrives(&u, &check(&format!("serv:{name}")))
+            .await?
+            .is_some());
+        open.push(u);
+    }
+    assert_eq!(g.sessions().await?, 4);
+    let mut later = data.clone();
+    later[19] = 1;
+    assert_eq!(g.arrives(&fake, &later).await?, relay);
+    if let Some(relay) = relay {
+        g.udp.send_to(&success(&later), relay).await?;
+    }
+    assert_eq!(timeout(WAIT, fake.recv(&mut [0; 64])).await??, 20);
+    // A username longer than ICE allows never starts one.
+    let long = g.sender("127.0.0.3").await?;
+    let mut huge = check("serv:clie");
+    huge.truncate(20);
+    huge.extend([0, 6, 2, 4]);
+    huge.extend([b':'; 516]);
+    huge.extend([0, 8, 0, 20]);
+    huge.extend([9; 20]);
+    huge[2..4].copy_from_slice(&544u16.to_be_bytes());
+    drop(open);
+    long.send(&huge).await?;
+    assert!(timeout(QUIET, g.udp.recv(&mut [0; 999])).await.is_err());
+    g.s.close().await
+}
+#[tokio::test]
+async fn early_refusals_reach_the_client_at_once() -> Result<()> {
+    let g = Gate::run(STRICT).await?;
+    let head = b"POST /v1/join/1 HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 90\r\n\r\n";
+    let refusal = answer("403 Forbidden", "no");
+    for (sent, backend_closes) in [(0, false), (5, false), (5, true)] {
+        let mut c = g.connect("127.0.0.1").await?;
+        let part = [&head[..], &vec![b'x'; sent]].concat();
+        c.write_all(&part).await?;
+        let mut b = g.accept().await?;
+        exact(&mut b, &part).await?;
+        b.write_all(&refusal).await?;
+        if backend_closes {
+            b.shutdown().await?;
+        }
+        exact(&mut c, &refusal).await?;
+        assert_eq!(timeout(QUIET, c.read(&mut [0])).await??, 0);
+        // The rest of the body never becomes another request.
+        c.write_all(JOIN).await?;
+        let mut rest = Vec::new();
+        timeout(WAIT, b.read_to_end(&mut rest)).await??;
+        assert!(rest.is_empty());
+    }
+    // An early success is no join.
+    let mut c = g.connect("127.0.0.1").await?;
+    let offer = post(&sdp("clie"));
+    c.write_all(&offer[..offer.len() - 1]).await?;
+    let mut b = g.accept().await?;
+    b.write_all(&answer("200 OK", &sdp("serv"))).await?;
+    timeout(WAIT, c.read_to_end(&mut Vec::new())).await??;
+    let u = g.sender("127.0.0.1").await?;
+    assert!(g.arrives(&u, &check("serv:clie")).await?.is_none());
+    g.s.close().await
+}
+#[tokio::test]
+async fn kept_connections_share_the_request_rate() -> Result<()> {
+    let (s, addr, geyser) = signaling("[limits]\nsignaling_burst=3\nsignaling_per_10s=1").await?;
+    let mut c = TcpStream::connect(addr).await?;
+    let motd = answer("200 OK", "{}");
+    c.write_all(JOIN).await?;
+    let (mut b, _) = timeout(WAIT, geyser.accept()).await??;
+    timeout(WAIT, b.read_exact(&mut [0; 28])).await??;
+    for i in 0..3 {
+        if i > 0 {
+            c.write_all(JOIN).await?;
+        }
+        exact(&mut b, JOIN).await?;
+        b.write_all(&motd).await?;
+        exact(&mut c, &motd).await?;
+    }
+    c.write_all(JOIN).await?;
+    assert_eq!(timeout(WAIT, b.read(&mut [0])).await??, 0);
+    assert!(!refused(&s, addr, &geyser, JOIN).await?);
+    s.close().await
+}
+#[tokio::test]
+async fn a_reload_shrinks_the_remembered_joins() -> Result<()> {
+    let g = Gate::run(STRICT).await?;
+    for name in ["aaaa", "bbbb", "cccc"] {
+        g.join("127.0.0.1", "serv", name).await?;
+    }
+    let raw = fs::read_to_string(&g.s.path)?;
+    let next = format!("{STRICT}\nmax_signaling_grants_per_ip=1");
+    fs::write(&g.s.path, raw.replace(STRICT, &next))?;
+    g.s.app.reload().await?;
+    for (name, kept) in [("aaaa", false), ("bbbb", false), ("cccc", true)] {
+        let u = g.sender("127.0.0.1").await?;
+        let data = check(&format!("serv:{name}"));
+        assert_eq!(g.arrives(&u, &data).await?.is_some(), kept, "{name}");
+    }
+    g.s.close().await
 }
