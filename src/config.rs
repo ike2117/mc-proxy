@@ -37,6 +37,21 @@ pub struct Config {
     #[serde(default)]
     pub external_blocklists: Feeds,
 }
+/// A TOML error without the text that it is about, which may be a URL with credentials.
+fn syntax(raw: &str, e: &toml::de::Error) -> anyhow::Error {
+    let mut message = e.message().replace('\n', ", ");
+    if let (Some(from), Some(to)) = (message.find('"'), message.rfind('"')) {
+        if from < to {
+            message.replace_range(from + 1..to, "...");
+        }
+    }
+    if message.contains("://") {
+        message = "invalid entry".into();
+    }
+    let before = e.span().and_then(|span| raw.get(..span.start));
+    let line = before.unwrap_or_default().matches('\n').count() + 1;
+    anyhow::anyhow!("line {line}: {message}")
+}
 pub fn socket() -> PathBuf {
     "/run/mc-proxy/mc-proxy.sock".into()
 }
@@ -91,7 +106,7 @@ impl Config {
         parsed.with_context(|| format!("config {}", path.display()))
     }
     fn parse(raw: &str) -> Result<Self> {
-        let mut c: Self = toml::from_str(raw)?;
+        let mut c: Self = toml::from_str(raw).map_err(|e| syntax(raw, &e))?;
         c.limits.validate()?;
         c.geoip.validate()?;
         c.external_blocklists.validate()?;
@@ -137,10 +152,12 @@ impl Config {
             debug_assert!(u.signaling.is_some() == u.require_signaling.is_some());
         }
     }
-    /// Where downloaded blocklists are kept: next to the admin socket, which is the one
-    /// directory that the proxy can write to.
-    pub(crate) fn feed_dir(&self) -> PathBuf {
-        self.admin_socket.with_file_name("feeds")
+    /// Where downloaded blocklists are kept: next to the admin socket, in the one directory
+    /// that the proxy can write to.
+    pub(crate) fn feed_file(&self) -> PathBuf {
+        let mut path = self.admin_socket.clone().into_os_string();
+        path.push(".feeds");
+        path.into()
     }
     /// Every TCP address that players connect to.
     pub fn tcp_listeners(&self) -> impl Iterator<Item = SocketAddrV4> + '_ {
@@ -316,6 +333,70 @@ impl Limits {
                 && self.signaling_resume_secs <= 300,
             "limit exceeds fixed capacity"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const BASE: &str = "listen_addr='127.0.0.1:1'\n[routes.test]\ntarget='127.0.0.1:2'\n";
+
+    #[test]
+    fn errors_do_not_show_credentials() -> Result<()> {
+        let bad = "https://user:hunter2@example.com:99999/list?token=hunter2";
+        for (lists, want) in [
+            (
+                format!("sources=['{bad}']"),
+                "blocklist source 1: invalid URL",
+            ),
+            (format!("sources='{bad}'"), "line 6: invalid type: string"),
+            (format!("sources=['{bad}'"), "line "),
+            (format!("sources={bad}"), "line 6: "),
+            (format!("'{bad}'=true"), "line 6: "),
+            ("enabled='hunter2'".into(), "line 6: invalid type: string"),
+            ("enable=true".into(), "line 6: unknown field `enable`"),
+        ] {
+            let raw = format!("{BASE}[external_blocklists]\nrefresh_interval_secs=1\n{lists}");
+            let e = Config::parse(&raw).err().context("accepted")?;
+            let e = format!("{e:#} {e:?}");
+            assert!(!e.contains("hunter2") && !e.contains("user"), "{e}");
+            assert!(e.contains(want), "{e:?} lacks {want:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn built_in_defaults() -> Result<()> {
+        let raw = "[external_blocklists]\nenabled=true\n[geoip]\ncountry_mode='allowlist'\n";
+        let c = Config::parse(&format!("{BASE}{raw}"))?;
+        assert!(c.external_blocklists.enabled);
+        assert_eq!(
+            c.external_blocklists.sources,
+            [crate::feeds::DEFAULT_SOURCE]
+        );
+        // The sample config shows the same paths.
+        let sample = Config::read(Path::new("config/config.toml"))?;
+        assert_eq!(c.geoip.country_db_path, sample.geoip.country_db_path);
+        assert_eq!(c.geoip.asn_db_path, sample.geoip.asn_db_path);
+        // Countries have no default. It would change who a policy without any lets in.
+        assert!(c.geoip.countries.is_empty());
+        let none = "[external_blocklists]\nenabled=true\nsources=[]";
+        assert!(Config::parse(&format!("{BASE}{none}")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn samples_agree() -> Result<()> {
+        let doc = std::fs::read_to_string("docs/HANDOFF.md")?;
+        let start = doc.find("```toml\nlisten_addr").context("no sample")? + 8;
+        let end = start + doc[start..].find("```").context("no end")?;
+        let sample = std::fs::read_to_string("config/config.toml")?;
+        // The same settings, whatever the comments say.
+        let table = |raw: &str| toml::from_str::<toml::Table>(raw);
+        assert_eq!(table(&doc[start..end])?, table(&sample)?);
+        let c = Config::parse(&sample)?;
+        assert!(!c.external_blocklists.enabled);
         Ok(())
     }
 }

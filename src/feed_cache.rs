@@ -1,21 +1,29 @@
-//! The last good copy of each blocklist source. Downloads are also kept on disk, so that a
-//! restart neither loses a list nor downloads it again.
-use crate::feeds::Purpose;
+//! What is known about each downloaded blocklist: the copy in use, a newer one that is not in use
+//! yet, and the last attempt. One file keeps all of it, so that a restart neither loses a list nor
+//! downloads it again.
+use crate::feeds::{Loaded, Purpose, MAX_ENTRIES, MAX_SOURCES};
 use anyhow::{ensure, Context, Result};
 use ipnet::Ipv4Net;
 use ring::digest;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fmt::Write as _,
     fs,
-    io::{ErrorKind, Write as _},
+    io::{ErrorKind, Read as _, Write as _},
+    ops::Add,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{fs::File, io::AsyncReadExt};
+use tokio::time::{timeout, Instant};
 
 pub(crate) const MAX_BYTES: usize = 10 * 1024 * 1024;
+/// More than `State::trim` and `State::record` ever let the file grow to.
+const MAX_FILE: usize = 32 * 1024 * 1024;
+const MAGIC: &str = "mc-proxy-feeds-1";
+/// The longest wait for the disk, or for another load to finish.
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DAY: Duration = Duration::from_secs(86400);
 /// Failed updates are retried after one minute, then two, four and so on up to four hours.
 const RETRY: Duration = Duration::from_secs(60);
@@ -23,79 +31,10 @@ const MAX_RETRY: Duration = Duration::from_secs(4 * 3600);
 /// Timers are not exact. A source that is due within this time is due.
 const SLACK: Duration = Duration::from_secs(1);
 
-pub struct Cache {
-    pub(crate) client: reqwest::Client,
-    pub(crate) known: tokio::sync::Mutex<HashMap<String, Entry>>,
-}
-impl Cache {
-    pub fn new() -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .timeout(Duration::from_secs(20))
-            .build()?;
-        Ok(Self {
-            client,
-            known: Default::default(),
-        })
-    }
-}
-/// What is known about one source.
-#[derive(Default, Debug)]
-pub(crate) struct Entry {
-    pub nets: Vec<Ipv4Net>,
-    pub bytes: usize,
-    updated: Option<SystemTime>,
-    /// Time of the last attempt and the number of failures since the last success.
-    failed: Option<(SystemTime, u32)>,
-}
-impl Entry {
-    pub fn accept(&mut self, nets: Vec<Ipv4Net>, bytes: usize, at: SystemTime) {
-        debug_assert!(bytes <= MAX_BYTES);
-        *self = Self {
-            nets,
-            bytes,
-            updated: Some(at),
-            failed: None,
-        };
-    }
-    /// Returns the number of failures in a row.
-    pub fn fail(&mut self) -> u32 {
-        let count = self.failed.map_or(0, |(_, n)| n).saturating_add(1);
-        self.failed = Some((SystemTime::now(), count));
-        count
-    }
-    pub fn has_failed(&self) -> bool {
-        self.failed.is_some()
-    }
-    /// Time until the next attempt.
-    pub fn wait(&self, max_age: Duration) -> Duration {
-        match (self.failed, self.updated) {
-            (Some((at, count)), _) => backoff(count).min(max_age).saturating_sub(age(at)),
-            (None, Some(at)) => max_age.saturating_sub(age(at)),
-            (None, None) => Duration::ZERO,
-        }
-    }
-    /// A reload is a request to try again, so it skips all but the first minute of a backoff.
-    /// It does not replace a copy that is recent enough.
-    pub fn is_due(&self, max_age: Duration, purpose: Purpose) -> bool {
-        let asked =
-            purpose == Purpose::Reload && self.failed.is_some_and(|(at, _)| age(at) >= RETRY);
-        asked || self.wait(max_age) < SLACK
-    }
-}
 /// The delay after `failures` failed attempts in a row.
 pub(crate) fn backoff(failures: u32) -> Duration {
     let doublings = failures.saturating_sub(1).min(8);
     (RETRY * (1 << doublings)).min(MAX_RETRY)
-}
-/// A time slightly in the future means that the clock was set back. Anything else in the
-/// future is not a usable time.
-fn age(at: SystemTime) -> Duration {
-    match at.elapsed() {
-        Ok(age) => age,
-        Err(e) if e.duration() < DAY => Duration::ZERO,
-        Err(_) => Duration::MAX,
-    }
 }
 /// How long a download stays current. Spamhaus asks for at most one a day, so a shorter
 /// interval, for example for a local file, does not apply to its lists.
@@ -111,122 +50,367 @@ pub(crate) fn max_age(source: &str, interval: Duration) -> Duration {
         interval
     }
 }
-fn file(dir: &Path, source: &str) -> Result<PathBuf> {
-    let hash = digest::digest(&digest::SHA256, source.as_bytes());
-    let mut name = String::with_capacity(64);
-    for byte in hash.as_ref() {
-        write!(name, "{byte:02x}")?;
-    }
-    debug_assert_eq!(name.len(), 64);
-    Ok(dir.join(name))
+fn sha256(data: &[u8]) -> String {
+    let hash = digest::digest(&digest::SHA256, data);
+    hash.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
-pub(crate) async fn read(path: &Path) -> Result<(Vec<u8>, SystemTime)> {
-    let meta = tokio::fs::metadata(path).await?;
-    ensure!(meta.is_file(), "not a regular file");
-    let mut out = vec![];
-    File::open(path)
-        .await?
-        .take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut out)
-        .await?;
-    ensure!(out.len() <= MAX_BYTES, "feed too large");
-    Ok((out, meta.modified()?))
+/// Names a source without the credentials that its URL may hold.
+pub(crate) fn key(source: &str) -> String {
+    sha256(source.as_bytes())
 }
-/// The state that an earlier run left behind. Anything unusable counts as absent.
-pub(crate) async fn restore(dir: &Path, source: &str) -> Entry {
-    let mut entry = Entry::default();
-    let stored = async {
-        let path = file(dir, source)?;
-        if let Some((raw, at)) = present(read(&path).await)? {
-            entry.accept(crate::feeds::parse(&raw, true)?, raw.len(), at);
+
+/// A moment in the past. Its age follows the monotonic clock, so changes to the system clock do
+/// not matter while the proxy runs. On disk it is a Unix time. One that is in the future after a
+/// restart counts as just now, which delays the next attempt by no more than one full wait.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(from = "u64", into = "u64")]
+pub(crate) struct Moment {
+    before: Duration,
+    seen: Instant,
+}
+impl Moment {
+    pub fn now() -> Self {
+        Self {
+            before: Duration::ZERO,
+            seen: Instant::now(),
         }
-        if let Some((raw, at)) = present(read(&path.with_extension("failed")).await)? {
-            entry.failed = Some((at, std::str::from_utf8(&raw)?.trim().parse()?));
-        }
-        Ok::<_, anyhow::Error>(())
-    };
-    if let Err(e) = stored.await {
-        tracing::warn!(error = %format!("{e:#}"), ?dir, "stored blocklist is unusable");
     }
-    entry
+    fn age(&self) -> Duration {
+        self.before + self.seen.elapsed()
+    }
 }
-fn present<T>(result: Result<T>) -> Result<Option<T>> {
-    match result {
+fn unix_time() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.unwrap_or_default().as_secs()
+}
+impl From<u64> for Moment {
+    fn from(at: u64) -> Self {
+        Self {
+            before: Duration::from_secs(unix_time().saturating_sub(at)),
+            seen: Instant::now(),
+        }
+    }
+}
+impl From<Moment> for u64 {
+    fn from(moment: Moment) -> u64 {
+        unix_time().saturating_sub(moment.age().as_secs())
+    }
+}
+
+/// The networks of one source, and the size of the text that they came from.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct List {
+    pub nets: Vec<Ipv4Net>,
+    pub bytes: usize,
+}
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Size {
+    entries: usize,
+    bytes: usize,
+}
+impl Size {
+    pub fn of<'a>(lists: impl IntoIterator<Item = &'a Arc<List>>) -> Self {
+        lists.into_iter().fold(Self::default(), |sum, list| {
+            let (entries, bytes) = (list.nets.len(), list.bytes);
+            sum + Self { entries, bytes }
+        })
+    }
+    pub fn fits(&self, max_entries: usize) -> bool {
+        self.entries <= max_entries && self.bytes <= MAX_BYTES
+    }
+    pub fn bytes_left(&self) -> usize {
+        MAX_BYTES.saturating_sub(self.bytes)
+    }
+}
+impl Add for Size {
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        Self {
+            entries: self.entries + other.entries,
+            bytes: self.bytes + other.bytes,
+        }
+    }
+}
+
+/// One downloaded source.
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub(crate) struct Entry {
+    /// The last attempt.
+    tried: Option<Moment>,
+    /// Failed attempts since the last download.
+    failures: u32,
+    /// The copy in use.
+    pub current: Option<Arc<List>>,
+    /// A newer download. It replaces `current` once a configuration that includes it is in use.
+    pub staged: Option<Arc<List>>,
+}
+impl Entry {
+    pub fn newest(&self) -> Option<&Arc<List>> {
+        self.staged.as_ref().or(self.current.as_ref())
+    }
+    pub fn has_failed(&self) -> bool {
+        self.failures > 0
+    }
+    fn fail(&mut self) {
+        self.tried = Some(Moment::now());
+        self.failures = self.failures.saturating_add(1);
+    }
+    /// Time until the next attempt.
+    pub fn wait(&self, max_age: Duration) -> Duration {
+        let Some(tried) = self.tried else {
+            return Duration::ZERO;
+        };
+        let full = if self.has_failed() {
+            backoff(self.failures).min(max_age)
+        } else {
+            max_age
+        };
+        full.saturating_sub(tried.age())
+    }
+    /// A reload is a request to try again, so it skips all but the first minute of a backoff.
+    /// It does not replace a copy that is recent enough.
+    pub fn is_due(&self, max_age: Duration, purpose: Purpose) -> bool {
+        let asked = purpose == Purpose::Reload
+            && self.has_failed()
+            && self.tried.is_none_or(|at| at.age() >= RETRY);
+        asked || self.wait(max_age) < SLACK
+    }
+}
+
+type Entries = HashMap<String, Entry>;
+#[derive(Default)]
+pub(crate) struct State {
+    /// By `key`.
+    pub entries: Entries,
+    /// The keys that the running configuration uses.
+    live: Vec<String>,
+    /// The last good content of the local files in use, and how often reading them has failed.
+    pub local: HashMap<String, Arc<List>>,
+    pub local_failures: u32,
+    restored: bool,
+    /// There is something that the file does not have.
+    dirty: bool,
+}
+impl State {
+    pub fn entry(&self, key: &str) -> Entry {
+        self.entries.get(key).cloned().unwrap_or_default()
+    }
+    /// Notes the result of an attempt. A new list is only staged. `wanted` are the sources of the
+    /// configuration that is being loaded, whose staged lists together obey the overall limits.
+    pub fn record(&mut self, key: &str, result: Result<List>, wanted: &[String]) -> Result<()> {
+        self.dirty = true;
+        let list = match result {
+            Ok(list) => Arc::new(list),
+            Err(e) => {
+                self.entries.entry(key.to_owned()).or_default().fail();
+                return Err(e);
+            }
+        };
+        let others = wanted.iter().filter(|k| *k != key);
+        let others = others.filter_map(|k| self.entries.get(k)?.staged.as_ref());
+        let fits = Size::of(others.chain([&list])).fits(MAX_ENTRIES);
+        let entry = self.entries.entry(key.to_owned()).or_default();
+        // This was a download, even if the list is of no use. The next one can wait.
+        entry.tried = Some(Moment::now());
+        entry.failures = 0;
+        entry.staged = fits.then_some(list);
+        ensure!(fits, "the new lists together exceed the feed limits");
+        Ok(())
+    }
+    /// Forgets sources that no configuration uses. For a day, some are kept in case they come
+    /// back, because a list must not be downloaded again so soon.
+    pub fn trim(&mut self, wanted: &[String]) {
+        let (live, mut count, mut size) = (&self.live, 0, Size::default());
+        self.entries.retain(|key, entry| {
+            if wanted.contains(key) || live.contains(key) {
+                return true;
+            }
+            let next = size + Size::of(entry.current.iter().chain(&entry.staged));
+            let keep = entry.tried.is_some_and(|at| at.age() < DAY)
+                && count < MAX_SOURCES
+                && next.fits(MAX_ENTRIES);
+            if keep {
+                (count, size) = (count + 1, next);
+            }
+            keep
+        });
+        debug_assert!(count <= MAX_SOURCES);
+    }
+}
+
+pub struct Cache {
+    pub(crate) client: reqwest::Client,
+    /// For each download, from the connection to the last byte.
+    pub(crate) timeout: Duration,
+    pub(crate) state: parking_lot::Mutex<State>,
+    /// Held during a load, so that there is only one at a time.
+    pub(crate) loading: tokio::sync::Mutex<()>,
+    /// Held by a write until it has ended, even if nobody waits for it any more.
+    writing: Arc<tokio::sync::Mutex<()>>,
+}
+impl Cache {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            client: reqwest::Client::builder().https_only(true).build()?,
+            timeout: Duration::from_secs(20),
+            state: Default::default(),
+            loading: Default::default(),
+            writing: Default::default(),
+        })
+    }
+    /// Call this once the configuration that `loaded` belongs to is in use.
+    pub(crate) fn publish(&self, loaded: Loaded) {
+        let mut state = self.state.lock();
+        for (key, list) in loaded.accepted {
+            let entry = state.entries.entry(key).or_default();
+            if entry.staged.as_ref().is_some_and(|s| Arc::ptr_eq(s, &list)) {
+                entry.staged = None;
+            }
+            entry.current = Some(list);
+        }
+        state.live = loaded.remote;
+        state.local = loaded.local;
+        state.local_failures = loaded.local_failures;
+        state.trim(&[]);
+    }
+    /// Reads what an earlier run left behind, unless that is done. A missing or damaged file
+    /// counts as empty. If the disk fails at startup, a later load tries again.
+    pub(crate) async fn restore(&self, file: &Path, purpose: Purpose) -> Result<()> {
+        if self.state.lock().restored {
+            return Ok(());
+        }
+        let path = file.to_owned();
+        let work = tokio::task::spawn_blocking(move || read_state(&path));
+        let done = timeout(IO_TIMEOUT, work).await.context("timed out");
+        let done = done.and_then(|r| r?);
+        let mut state = self.state.lock();
+        state.restored = done.is_ok() || purpose != Purpose::Startup;
+        // Times from before a change of the clock are only right once they are written again.
+        state.dirty = true;
+        state.entries = match done {
+            Ok(entries) => entries,
+            Err(e) => {
+                state.entries.clear();
+                return Err(e.context(format!("cannot read {}", file.display())));
+            }
+        };
+        Ok(())
+    }
+    /// Before downloads, notes them on disk as failed. If the proxy stops before it can store
+    /// the result, the next start then waits like after any other failure.
+    pub(crate) async fn save_attempts(&self, file: &Path, due: &[&str]) -> Result<()> {
+        let mut entries = self.state.lock().entries.clone();
+        for key in due {
+            entries.entry((*key).to_owned()).or_default().fail();
+        }
+        self.write(file, entries).await
+    }
+    pub(crate) async fn save(&self, file: &Path) -> Result<()> {
+        let entries = {
+            let state = self.state.lock();
+            if !state.dirty {
+                return Ok(());
+            }
+            state.entries.clone()
+        };
+        self.write(file, entries).await?;
+        self.state.lock().dirty = false;
+        Ok(())
+    }
+    async fn write(&self, file: &Path, entries: Entries) -> Result<()> {
+        let path = file.to_owned();
+        let work = async {
+            let writing = self.writing.clone().lock_owned().await;
+            let write = move || {
+                let _writing = writing;
+                write_state(&path, &entries)
+            };
+            tokio::task::spawn_blocking(write).await?
+        };
+        let done = timeout(IO_TIMEOUT, work).await.context("timed out");
+        done.and_then(|r| r)
+            .with_context(|| format!("cannot write {}", file.display()))
+    }
+}
+
+fn header(body: &[u8]) -> String {
+    format!("{MAGIC} {}\n", sha256(body))
+}
+fn encode(entries: &Entries) -> Result<Vec<u8>> {
+    let body = serde_json::to_vec(entries)?;
+    let mut out = header(&body).into_bytes();
+    out.extend_from_slice(&body);
+    ensure!(out.len() <= MAX_FILE, "too much data");
+    Ok(out)
+}
+fn decode(raw: &[u8]) -> Result<Entries> {
+    let length = header(b"").len();
+    let (head, body) = raw.split_at_checked(length).context("incomplete")?;
+    ensure!(head == header(body).as_bytes(), "incomplete or damaged");
+    Ok(serde_json::from_slice(body)?)
+}
+fn read_state(file: &Path) -> Result<Entries> {
+    let raw = match read(file, MAX_FILE) {
         Err(e)
             if e.downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
         {
-            Ok(None)
+            return Ok(Entries::default());
         }
-        result => result.map(Some),
-    }
+        result => result?,
+    };
+    Ok(decode(&raw).unwrap_or_else(|e| {
+        tracing::error!(error = %format!("{e:#}"), ?file, "stored blocklists are unusable");
+        Entries::default()
+    }))
 }
-pub(crate) enum Outcome {
-    Downloaded(Vec<u8>),
-    Failed(u32),
-}
-/// Records an attempt on disk. Without a writable directory, only restarts are affected.
-pub(crate) async fn store(dir: &Path, source: &str, outcome: Outcome) {
-    let (path, parent) = (file(dir, source), dir.to_owned());
-    let work = tokio::task::spawn_blocking(move || -> Result<()> {
-        let path = path?;
-        create(&parent)?;
-        let failed = path.with_extension("failed");
-        match outcome {
-            Outcome::Failed(count) => replace(&failed, count.to_string().as_bytes()),
-            Outcome::Downloaded(raw) => {
-                replace(&path, &raw)?;
-                match fs::remove_file(&failed) {
-                    Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
-                    _ => Ok(()),
-                }
-            }
-        }
-    });
-    // A stalled disk must not hold up the proxy.
-    let done = tokio::time::timeout(Duration::from_secs(5), work).await;
-    let done = done.context("timed out").and_then(|r| r?);
-    if let Err(e) = done {
-        tracing::warn!(error = %format!("{e:#}"), ?dir,
-            "cannot store blocklist state; a restart will download it again");
-    }
-}
-/// Fails if a download could not be kept in `dir`.
-pub(crate) async fn check(dir: &Path) -> Result<()> {
-    let dir = dir.to_owned();
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        create(&dir)?;
-        let probe = dir.join("probe");
-        replace(&probe, b"")?;
-        fs::remove_file(probe)?;
-        Ok(())
-    })
-    .await?
-}
-fn create(dir: &Path) -> std::io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
+/// Reads a regular file of at most `max` bytes.
+pub(crate) fn read(path: &Path, max: usize) -> Result<Vec<u8>> {
+    ensure!(fs::metadata(path)?.is_file(), "not a regular file");
+    let mut out = vec![];
+    let file = fs::File::open(path)?;
+    file.take(max as u64 + 1).read_to_end(&mut out)?;
+    ensure!(out.len() <= max, "feed too large");
+    Ok(out)
 }
 /// Never leaves a partial file under the final name, even after a power loss.
-fn replace(path: &Path, data: &[u8]) -> Result<()> {
-    let new = path.with_extension("new");
+fn write_state(file: &Path, entries: &Entries) -> Result<()> {
+    let data = encode(entries)?;
+    if let Some(parent) = file.parent() {
+        let mut dir = fs::DirBuilder::new();
+        dir.recursive(true).mode(0o700).create(parent)?;
+    }
+    let mut new = file.to_owned().into_os_string();
+    new.push(".new");
+    let new = PathBuf::from(new);
     let mut out = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
         .open(&new)?;
-    out.write_all(data)?;
+    out.write_all(&data)?;
     out.sync_all()?;
-    fs::rename(&new, path)?;
+    fs::rename(&new, file)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    const WEEK: Duration = Duration::from_secs(7 * 86400);
+
+    fn list(net: &str) -> Result<List> {
+        Ok(List {
+            nets: vec![net.parse()?],
+            bytes: net.len() + 1,
+        })
+    }
+    fn ago(age: Duration) -> Option<Moment> {
+        let mut moment = Moment::now();
+        moment.before = age;
+        Some(moment)
+    }
 
     #[test]
     fn retry_schedule() {
@@ -242,19 +426,15 @@ mod tests {
         // Never longer than the interval, and a reload may ask again after a minute.
         assert!(near(entry.wait(Duration::from_secs(5)), 5));
         assert!(!entry.is_due(day, Purpose::Reload));
-        entry.failed = Some((SystemTime::now() - RETRY, 9));
+        entry.tried = ago(RETRY);
         assert!(entry.is_due(day, Purpose::Reload));
         assert!(!entry.is_due(day, Purpose::Startup));
         // A current copy is not replaced, not even on reload.
-        entry.accept(vec![], 0, SystemTime::now() - day / 2);
+        entry.failures = 0;
+        entry.tried = ago(day / 2);
         assert!(near(entry.wait(day), 43200));
         assert!(!entry.is_due(day, Purpose::Reload));
-        entry.accept(vec![], 0, SystemTime::now() - day);
-        assert!(entry.is_due(day, Purpose::Refresh));
-        // Clock changes: a little ahead is current, far ahead is not.
-        entry.accept(vec![], 0, SystemTime::now() + day / 2);
-        assert!(!entry.is_due(day, Purpose::Refresh));
-        entry.accept(vec![], 0, SystemTime::now() + day * 3);
+        entry.tried = ago(day);
         assert!(entry.is_due(day, Purpose::Refresh));
     }
 
@@ -272,30 +452,152 @@ mod tests {
         assert_eq!(max_age("https://www.spamhaus.org/", DAY * 2), DAY * 2);
     }
 
+    /// Times that were stored before the clock was set back are in the future.
+    #[tokio::test(start_paused = true)]
+    async fn clock_changes_delay_an_attempt_by_one_wait_at_most() -> Result<()> {
+        for (failures, full) in [(1, RETRY), (0, DAY)] {
+            for ahead in [1, 3600 * 5, 86400 * 30] {
+                let tried = Some(Moment::from(unix_time() + ahead));
+                let entry = Entry {
+                    tried,
+                    failures,
+                    ..Default::default()
+                };
+                assert!(entry.wait(DAY) <= full);
+                assert!(!entry.is_due(DAY, Purpose::Startup));
+                // The system clock does not advance here, but the monotonic one does.
+                tokio::time::advance(full).await;
+                assert!(entry.is_due(DAY, Purpose::Refresh));
+            }
+        }
+        // And a stored time is relative to the clock at the time of writing.
+        assert!(unix_time() - u64::from(Moment::from(unix_time() - 500)) >= 500);
+        assert!(u64::from(Moment::from(unix_time() + 500)) <= unix_time());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn state_survives_a_restart() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let dir = root.path().join("feeds");
-        let source = "https://example.com/list";
-        assert!(restore(&dir, source).await.updated.is_none());
-        store(&dir, source, Outcome::Failed(3)).await;
-        let entry = restore(&dir, source).await;
-        assert!(entry.nets.is_empty() && entry.failed.is_some_and(|f| f.1 == 3));
-        assert!(!entry.is_due(DAY, Purpose::Startup));
-        store(
-            &dir,
-            source,
-            Outcome::Downloaded(b"192.0.2.0/24\n".to_vec()),
-        )
-        .await;
-        let entry = restore(&dir, source).await;
-        assert_eq!(entry.nets, ["192.0.2.0/24".parse()?]);
-        assert!(entry.failed.is_none() && !entry.is_due(DAY, Purpose::Startup));
-        // One file: nothing temporary is left.
-        check(&dir).await?;
-        assert_eq!(fs::read_dir(&dir)?.count(), 1);
-        fs::write(file(&dir, source)?, "<html>")?;
-        assert!(restore(&dir, source).await.is_due(DAY, Purpose::Startup));
+        let file = root.path().join("run/feeds");
+        let cache = Cache::new()?;
+        cache.restore(&file, Purpose::Startup).await?;
+        let wanted = [key("a"), key("b")];
+        {
+            let mut state = cache.state.lock();
+            for net in ["192.0.2.0/24", "198.51.100.0/24"] {
+                state.record(&wanted[0], list(net), &wanted)?;
+                let staged = state.entries.get_mut(&wanted[0]).context("no entry")?;
+                staged.current = staged.current.take().or_else(|| staged.staged.take());
+            }
+            let down = Err(anyhow::anyhow!("down"));
+            assert!(state.record(&wanted[1], down, &wanted).is_err());
+        }
+        cache.save(&file).await?;
+        let next = Cache::new()?;
+        next.restore(&file, Purpose::Startup).await?;
+        let (a, b) = {
+            let state = next.state.lock();
+            (state.entry(&wanted[0]), state.entry(&wanted[1]))
+        };
+        let nets = |list: Option<Arc<List>>| list.map(|l| l.nets.clone());
+        assert_eq!(nets(a.current.clone()), Some(list("192.0.2.0/24")?.nets));
+        assert_eq!(nets(a.staged.clone()), Some(list("198.51.100.0/24")?.nets));
+        assert!(!a.is_due(DAY, Purpose::Startup) && !a.has_failed());
+        assert!(!b.is_due(DAY, Purpose::Startup) && b.failures == 1);
+        // Nothing temporary is left.
+        assert_eq!(fs::read_dir(root.path().join("run"))?.count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn damaged_files_are_not_used() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("feeds");
+        let mut state = State::default();
+        state.record("a", list("192.0.2.0/24"), &[])?;
+        let good = encode(&state.entries)?;
+        assert_eq!(decode(&good)?.len(), 1);
+        for cut in [0, 10, good.len() / 2, good.len() - 1] {
+            assert!(decode(&good[..cut]).is_err(), "{cut}");
+        }
+        let mut flipped = good.clone();
+        let at = good.len() - 30;
+        flipped[at] ^= 1;
+        assert!(decode(&flipped).is_err());
+        // This is not an error of the disk, so the list is downloaded again.
+        fs::write(&file, &good[..good.len() / 2])?;
+        let cache = Cache::new()?;
+        cache.restore(&file, Purpose::Startup).await?;
+        assert!(cache.state.lock().entries.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unreadable_file_is_tried_again_after_startup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("feeds");
+        fs::create_dir(&file)?;
+        let cache = Cache::new()?;
+        assert!(cache.restore(&file, Purpose::Startup).await.is_err());
+        fs::remove_dir(&file)?;
+        let mut state = State::default();
+        state.record("a", list("192.0.2.0/24"), &[])?;
+        fs::write(&file, encode(&state.entries)?)?;
+        cache.restore(&file, Purpose::Refresh).await?;
+        assert_eq!(cache.state.lock().entries.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_write_delays_nobody_and_shares_nothing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("feeds");
+        let cache = Cache::new()?;
+        cache.state.lock().dirty = true;
+        let stalled = cache.writing.clone().lock_owned().await;
+        let start = Instant::now();
+        assert!(cache.save(&file).await.is_err());
+        assert!(start.elapsed() <= IO_TIMEOUT + SLACK);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        // What could not be written is written later.
+        drop(stalled);
+        cache.save(&file).await?;
+        assert!(file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn unused_sources_are_kept_for_a_day_within_the_limits() -> Result<()> {
+        let mut state = State::default();
+        for i in 0..MAX_SOURCES + 10 {
+            state.record(&i.to_string(), list("192.0.2.0/24"), &[])?;
+        }
+        state.live = vec!["0".into()];
+        state.trim(&["1".into()]);
+        assert_eq!(state.entries.len(), MAX_SOURCES + 2);
+        assert!(state.entries.contains_key("0") && state.entries.contains_key("1"));
+        for entry in state.entries.values_mut() {
+            entry.tried = ago(WEEK);
+        }
+        state.trim(&["1".into()]);
+        assert_eq!(state.entries.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn staged_lists_share_the_limits() -> Result<()> {
+        let mut state = State::default();
+        let wanted = ["a".to_owned(), "b".to_owned()];
+        let half = || List {
+            nets: vec![],
+            bytes: MAX_BYTES / 2 + 1,
+        };
+        state.record("a", Ok(half()), &wanted)?;
+        assert!(state.record("b", Ok(half()), &wanted).is_err());
+        let b = state.entry("b");
+        // It counts as a download, so there is no retry before the next regular one.
+        assert!(b.staged.is_none() && !b.has_failed() && !b.is_due(DAY, Purpose::Reload));
         Ok(())
     }
 }

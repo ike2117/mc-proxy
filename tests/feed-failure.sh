@@ -26,7 +26,6 @@ listen_addr="127.0.0.1:25565"
 target="127.0.0.1:25566"
 [external_blocklists]
 enabled=true
-sources=["$url"]
 TOML
 chmod 644 "$dir/config.toml"
 if [ -n "$list" ]; then
@@ -85,20 +84,40 @@ logged 'postponed' | grep -v '^0$'
 
 # With an old copy, the list stays active while the download fails.
 docker stop "$id" >/dev/null
-name=$(printf %s "$url" | sha256sum | cut -d ' ' -f 1)
-docker run --rm --network none -v "$volume:/run/mc-proxy" -v "$dir/list:/list:ro" alpine:3.21 \
-    sh -c "cd /run/mc-proxy/feeds && stat -c '%a %U %n' . * && rm ./*.failed && cp /list $name \
-        && touch -d '2020-01-01 00:00:00' $name"
+state=/run/mc-proxy/mc-proxy.sock.feeds
+in_volume(){ docker run --rm -i --network none -v "$volume:/run/mc-proxy" alpine:3.21 sh -c "$1"; }
+in_volume "stat -c '%a %U %n' $state" | grep '^600 root '
+# Writes the stored copy as the proxy would have some time ago.
+store(){
+    python3 -I - "$url" "$dir/list" "$1" <<'PY' | in_volume "cat > $state"
+import hashlib, json, sys, time
+url, path, age = sys.argv[1:]
+raw = open(path, "rb").read()
+records = [json.loads(line) for line in raw.splitlines()]
+nets = [record["cidr"] for record in records if "cidr" in record]
+entry = {"tried": int(time.time()) - int(age), "failures": 0,
+         "current": {"nets": nets, "bytes": len(raw)}, "staged": None}
+body = json.dumps({hashlib.sha256(url.encode()).hexdigest(): entry})
+print("mc-proxy-feeds-1", hashlib.sha256(body.encode()).hexdigest())
+print(body, end="")
+PY
+}
+store 200000
 docker start "$id" >/dev/null
 ready | grep -E '"external_ranges":[1-9]'
 test "$(logged 'blocklist download failed"')" = 2
 # A current copy is used without a download.
 docker stop "$id" >/dev/null
-docker run --rm --network none -v "$volume:/run/mc-proxy" alpine:3.21 \
-    sh -c "cd /run/mc-proxy/feeds && rm ./*.failed && touch $name"
+store 3600
 docker start "$id" >/dev/null
 ready | grep -E '"external_ranges":[1-9]'
 docker exec "$id" mc-proxy reload
 test "$(logged 'blocklist download failed"')" = 2
+# A cut-off copy is not used.
+docker stop "$id" >/dev/null
+in_volume 'f=/run/mc-proxy/mc-proxy.sock.feeds; n=$(stat -c %s $f); head -c $((n-20)) $f > /tmp/cut && cat /tmp/cut > $f'
+docker start "$id" >/dev/null
+ready | grep '"external_ranges":0'
+test "$(logged 'stored blocklists are unusable')" = 1
 docker stop "$id" >/dev/null
 test "$(docker inspect --format '{{.State.ExitCode}}' "$id")" = 0

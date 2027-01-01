@@ -10,15 +10,16 @@ metrics_addr = "127.0.0.1:9090" # Optional Prometheus endpoint
 # Set enabled = true to drop the networks on the Spamhaus DROP list, which is free to use:
 # https://www.spamhaus.org/drop/terms/ (c) The Spamhaus Project.
 enabled = false
-# Spamhaus asks for at most one download a day. Downloads are kept in run/feeds/, so a
-# restart or reload does not repeat them. If one fails, the proxy runs with the last copy,
+# Spamhaus asks for at most one download a day. Downloads are kept next to the admin socket,
+# so a restart or reload does not repeat them. If one fails, the proxy runs with the last copy,
 # or without the list if there is none, and tries again after a minute, then less often.
 refresh_interval_secs = 86400
 max_entries = 250000
-sources = [
-  "https://www.spamhaus.org/drop/drop_v4.json",
-  # "/etc/mc-proxy/feeds/local_blocklist.txt", # Your own addresses or CIDRs, one per line. Must exist
-]
+# DROP is the default. To use other lists, name every list that you want:
+# sources = [
+#   "https://www.spamhaus.org/drop/drop_v4.json",
+#   "/etc/mc-proxy/feeds/local_blocklist.txt", # Your own addresses or CIDRs, one per line. Must exist
+# ]
 
 [geoip]
 # To filter, put the MaxMind database in config/geoip/ and change the mode. A database is

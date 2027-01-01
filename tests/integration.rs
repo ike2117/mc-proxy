@@ -674,16 +674,16 @@ fn real_mmdb_decoding_and_validation() -> Result<()> {
         ..Default::default()
     };
     assert!(Databases::open(&policy).is_err());
-    policy.country_db_path = Some("tests/fixtures/GeoLite2-Country.mmdb".into());
+    policy.country_db_path = "tests/fixtures/GeoLite2-Country.mmdb".into();
     assert!(Databases::open(&policy).is_err());
-    policy.asn_db_path = Some("tests/fixtures/GeoLite2-ASN.mmdb".into());
+    policy.asn_db_path = "tests/fixtures/GeoLite2-ASN.mmdb".into();
     let db = Databases::open(&policy)?;
     assert_eq!(db.lookup("192.0.2.1".parse()?), (Some("US"), Some(64512)));
     assert_eq!(db.lookup(Ipv4Addr::LOCALHOST), (None, None));
     policy.asn_db_path = policy.country_db_path.clone();
     assert!(Databases::open(&policy).is_err());
     // The file behind a path is only needed while its policy is on.
-    policy.asn_db_path = Some("tests/fixtures/missing.mmdb".into());
+    policy.asn_db_path = "tests/fixtures/missing.mmdb".into();
     assert!(Databases::open(&policy).is_err());
     policy.asn_mode = Mode::Disabled;
     let db = Databases::open(&policy)?;
@@ -702,7 +702,8 @@ async fn feed_byte_cap_and_insecure_url() -> Result<()> {
     let cache = mc_proxy::feed_cache::Cache::new()?;
     let dir = tempfile::tempdir()?;
     let purpose = mc_proxy::feeds::Purpose::Startup;
-    assert!(f.load(&cache, dir.path(), purpose).await.is_err());
+    let file = dir.path().join("feeds");
+    assert!(f.load(&cache, &file, purpose).await.is_err());
     f.sources = vec!["http://example.invalid/list".into()];
     assert!(f.validate().is_err());
     Ok(())

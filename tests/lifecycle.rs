@@ -347,6 +347,8 @@ sources=["https://{}"]
             .success());
         assert!(timeout(WAIT, child.wait()).await??.success());
         drop(connection);
+        // The interrupted attempt is on record, and would delay the next one.
+        fs::remove_file(dir.path().join("admin.sock.feeds"))?;
     }
     Ok(())
 }

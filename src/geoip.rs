@@ -17,8 +17,8 @@ pub enum Mode {
 #[derive(Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
-    pub country_db_path: Option<PathBuf>,
-    pub asn_db_path: Option<PathBuf>,
+    pub country_db_path: PathBuf,
+    pub asn_db_path: PathBuf,
     pub country_mode: Mode,
     pub asn_mode: Mode,
     pub countries: Vec<String>,
@@ -28,10 +28,11 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            country_db_path: None,
-            asn_db_path: None,
+            country_db_path: "/etc/mc-proxy/geoip/GeoLite2-Country.mmdb".into(),
+            asn_db_path: "/etc/mc-proxy/geoip/GeoLite2-ASN.mmdb".into(),
             country_mode: Mode::Disabled,
             asn_mode: Mode::Disabled,
+            // No default: a policy without countries would begin to ban or admit some.
             countries: vec![],
             asns: vec![],
             ban_ttl_secs: 3600,
@@ -83,17 +84,16 @@ pub struct Databases {
 impl Databases {
     pub fn open(p: &Policy) -> Result<Self> {
         Ok(Self {
-            country: open(&p.country_mode, p.country_db_path.as_deref(), "Country")?,
-            asn: open(&p.asn_mode, p.asn_db_path.as_deref(), "ASN")?,
+            country: open(&p.country_mode, &p.country_db_path, "Country")?,
+            asn: open(&p.asn_mode, &p.asn_db_path, "ASN")?,
         })
     }
 }
 /// A path may be set ahead of time. Its file is only needed once the filter is on.
-fn open(mode: &Mode, path: Option<&Path>, kind: &str) -> Result<Option<Reader<Vec<u8>>>> {
+fn open(mode: &Mode, path: &Path, kind: &str) -> Result<Option<Reader<Vec<u8>>>> {
     if *mode == Mode::Disabled {
         return Ok(None);
     }
-    let path = path.with_context(|| format!("missing path of the {kind} database"))?;
     let named = || format!("{kind} database {}", path.display());
     let db = Reader::open_readfile(path).with_context(named)?;
     let found = &db.metadata.database_type;

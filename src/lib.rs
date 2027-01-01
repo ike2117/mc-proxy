@@ -26,7 +26,7 @@ use anyhow::{ensure, Result};
 use arc_swap::ArcSwap;
 use blocklist::{contains, memory::MemoryBlocklist, Blocklist, Full, Ipv4Range, RECLAIM, RETRIES};
 use config::Config;
-use feeds::Purpose;
+use feeds::{Loaded, Purpose};
 use ratelimit::{Counts, Rates};
 use std::{net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::Mutex, task::JoinSet, time::Instant};
@@ -42,15 +42,12 @@ pub struct RuntimeState {
     pub firewall: Arc<dyn Blocklist>,
 }
 impl RuntimeState {
-    async fn load(
+    /// Reads the config and opens its databases.
+    async fn read(
         path: PathBuf,
-        live: Arc<dyn Blocklist>,
-        dry: Arc<MemoryBlocklist>,
         lookup: Option<Arc<dyn geoip::Lookup>>,
-        cache: &feed_cache::Cache,
-        purpose: Purpose,
-    ) -> Result<Self> {
-        let (config, db) = tokio::task::spawn_blocking(move || -> Result<_> {
+    ) -> Result<(Config, Arc<dyn geoip::Lookup>)> {
+        tokio::task::spawn_blocking(move || -> Result<_> {
             let c = Config::read(&path)?;
             let db: Arc<dyn geoip::Lookup> = match lookup {
                 Some(db) => db,
@@ -58,25 +55,39 @@ impl RuntimeState {
             };
             Ok((c, db))
         })
-        .await??;
-        let feeds = &config.external_blocklists;
-        let loaded = feeds.load(cache, &config.feed_dir(), purpose).await?;
-        let allow = feeds::merge(&config.allowlist_cidrs);
-        let firewall: Arc<dyn Blocklist> = if config.dry_run { dry } else { live };
-        Ok(Self {
+        .await?
+    }
+    fn new(
+        config: Config,
+        db: Arc<dyn geoip::Lookup>,
+        loaded: &mut Loaded,
+        firewall: Arc<dyn Blocklist>,
+    ) -> Self {
+        Self {
+            allow: feeds::merge(&config.allowlist_cidrs),
             config,
             db,
-            external: loaded.ranges,
+            external: std::mem::take(&mut loaded.ranges),
             refresh_at: loaded.due,
-            allow,
             firewall,
-        })
+        }
     }
     pub fn allowed(&self, ip: Ipv4Addr) -> bool {
         contains(&self.allow, ip)
     }
     pub fn geo_blocked(&self, ip: Ipv4Addr) -> bool {
         !self.allowed(ip) && self.config.geoip.blocked(ip, self.db.as_ref())
+    }
+}
+fn firewall(
+    config: &Config,
+    live: &Arc<dyn Blocklist>,
+    dry: &Arc<MemoryBlocklist>,
+) -> Arc<dyn Blocklist> {
+    if config.dry_run {
+        dry.clone()
+    } else {
+        live.clone()
     }
 }
 // A shutdown request interrupted the operation. This is not a failure.
@@ -138,15 +149,12 @@ impl App {
     ) -> Result<Arc<Self>> {
         let dry = Arc::new(MemoryBlocklist::default());
         let feeds = feed_cache::Cache::new()?;
-        let state = RuntimeState::load(
-            path.clone(),
-            live.clone(),
-            dry.clone(),
-            lookup.clone(),
-            &feeds,
-            Purpose::Startup,
-        )
-        .await?;
+        let (config, db) = RuntimeState::read(path.clone(), lookup.clone()).await?;
+        let (lists, file) = (&config.external_blocklists, config.feed_file());
+        let mut loaded = lists.load(&feeds, &file, Purpose::Startup).await?;
+        let firewall = firewall(&config, &live, &dry);
+        let state = RuntimeState::new(config, db, &mut loaded, firewall);
+        feeds.publish(loaded);
         let rates = parking_lot::Mutex::new(Rates::new(&state.config.limits));
         Ok(Arc::new(Self {
             path,
@@ -174,33 +182,30 @@ impl App {
             stop: CancellationToken::new(),
         }))
     }
-    /// Loads the next state, and checks that it can replace the old one without a restart.
-    async fn load_next(&self, old: &RuntimeState) -> Result<RuntimeState> {
-        let loading = RuntimeState::load(
-            self.path.clone(),
-            self.live.clone(),
-            self.dry.clone(),
-            self.lookup.clone(),
-            &self.feeds,
-            Purpose::Reload,
-        );
-        let next = tokio::select! {
-            _ = self.stop.cancelled() => anyhow::bail!("proxy stopping"),
-            result = loading => result?,
-        };
-        ensure!(!self.stop.is_cancelled(), "proxy stopping");
-        if !next.config.same_listeners(&old.config) {
+    /// Loads the next state. Before it touches any blocklist, it checks that the config can
+    /// replace the old one without a restart.
+    async fn load_next(&self, old: &RuntimeState) -> Result<(RuntimeState, Loaded)> {
+        let (config, db) = RuntimeState::read(self.path.clone(), self.lookup.clone()).await?;
+        if !config.same_listeners(&old.config) {
             tracing::warn!("listener changes require restart");
             anyhow::bail!("listener changes require restart")
         }
-        Ok(next)
+        let (lists, file) = (&config.external_blocklists, config.feed_file());
+        let mut loaded = lists.load(&self.feeds, &file, Purpose::Reload).await?;
+        let firewall = firewall(&config, &self.live, &self.dry);
+        let next = RuntimeState::new(config, db, &mut loaded, firewall);
+        Ok((next, loaded))
     }
     pub async fn reload(&self) -> Result<()> {
         let _reload = self.reload_lock.lock().await;
         // Take over from a scheduled download instead of waiting for it.
         self.reloading.send_replace(());
         let old = self.state.load_full();
-        let next = self.load_next(&old).await?;
+        let (next, loaded) = tokio::select! {
+            _ = self.stop.cancelled() => anyhow::bail!("proxy stopping"),
+            result = self.load_next(&old) => result?,
+        };
+        ensure!(!self.stop.is_cancelled(), "proxy stopping");
         let switched = old.config.dry_run != next.config.dry_run;
         // Listing live bans can take many seconds. When leaving live mode, wait for
         // it before blocking bans. Dry-run listings are immediate, so when entering
@@ -242,6 +247,7 @@ impl App {
             }
         }
         self.state.store(Arc::new(next));
+        self.feeds.publish(loaded);
         self.grants.shrink(&self.state.load().config.limits);
         drop(reports);
         self.reloaded.send_replace(());
@@ -378,8 +384,8 @@ impl App {
         if !feeds.enabled {
             return Ok(());
         }
-        let dir = old.config.feed_dir();
-        let loaded = feeds.load(&self.feeds, &dir, Purpose::Refresh).await?;
+        let file = old.config.feed_file();
+        let mut loaded = feeds.load(&self.feeds, &file, Purpose::Refresh).await?;
         let _reload = self.reload_lock.lock().await;
         // Discard a download that raced with publication of a newer config.
         if !Arc::ptr_eq(&old, &self.state.load_full()) || self.stop.is_cancelled() {
@@ -390,10 +396,11 @@ impl App {
             config: old.config.clone(),
             db: old.db.clone(),
             allow: old.allow.clone(),
-            external: loaded.ranges,
+            external: std::mem::take(&mut loaded.ranges),
             refresh_at: loaded.due,
             firewall: old.firewall.clone(),
         }));
+        self.feeds.publish(loaded);
         Ok(())
     }
     pub async fn serve(self: Arc<Self>) -> Result<()> {
@@ -467,19 +474,27 @@ async fn bind_tcp(c: &Config) -> Result<Vec<TcpListener>> {
 mod tests {
     use super::*;
     use tokio::time::timeout;
+    /// Puts a source into the running config that Config::read would not accept.
+    fn use_source(app: &App, source: String, refresh_at: Option<Instant>) {
+        let old = app.state.load_full();
+        let mut config = old.config.clone();
+        config.external_blocklists.enabled = true;
+        config.external_blocklists.sources = vec![source];
+        app.state.store(Arc::new(RuntimeState {
+            config,
+            db: old.db.clone(),
+            allow: old.allow.clone(),
+            external: vec![],
+            refresh_at,
+            firewall: old.firewall.clone(),
+        }));
+    }
     #[tokio::test]
     async fn slow_tls_feed_does_not_hold_reload_lock() -> Result<()> {
-        let path = PathBuf::from("config/config.toml");
         let fw = Arc::new(MemoryBlocklist::default());
-        let app = App::start(path.clone(), fw.clone()).await?;
+        let app = App::start("config/config.toml".into(), fw).await?;
         let stalled = TcpListener::bind("127.0.0.1:0").await?;
-        let mut previous =
-            RuntimeState::load(path, fw, app.dry.clone(), None, &app.feeds, Purpose::Reload)
-                .await?;
-        let feeds = &mut previous.config.external_blocklists;
-        feeds.enabled = true;
-        feeds.sources = vec![format!("https://{}/", stalled.local_addr()?)];
-        app.state.store(Arc::new(previous));
+        use_source(&app, format!("https://{}/", stalled.local_addr()?), None);
         let worker = app.clone();
         let task = tokio::spawn(async move { worker.refresh_feeds().await });
         let (connection, _) = timeout(Duration::from_secs(2), stalled.accept()).await??;
@@ -524,18 +539,8 @@ mod tests {
         let shared = Arc::get_mut(&mut app).ok_or_else(|| anyhow::anyhow!("app in use"))?;
         shared.feeds.client = reqwest::Client::builder().no_proxy().build()?;
         let source = format!("http://{}/", server.local_addr()?);
-        let old = app.state.load_full();
-        let mut config = old.config.clone();
-        config.external_blocklists.sources = vec![source];
-        app.state.store(Arc::new(RuntimeState {
-            config,
-            db: old.db.clone(),
-            allow: vec![],
-            external: vec![],
-            refresh_at: old.refresh_at,
-            firewall: old.firewall.clone(),
-        }));
-        drop(old);
+        let due = app.state.load().refresh_at;
+        use_source(&app, source, due);
         let worker = app.clone();
         let job = tokio::spawn(async move { worker.periodic().await });
         for body in ["<html>", "192.0.2.0/24"] {
@@ -558,5 +563,30 @@ mod tests {
         assert!(!app.state.load().config.drop_legacy_ping);
         app.stop.cancel();
         timeout(Duration::from_secs(2), job).await??
+    }
+
+    #[tokio::test]
+    async fn refused_listener_change_leaves_the_blocklists_alone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("proxy.toml");
+        let text = format!(
+            "listen_addr='127.0.0.1:25565'\nadmin_socket={:?}\n[routes.test]\ntarget='127.0.0.1:25566'\n",
+            dir.path().join("admin.sock")
+        );
+        std::fs::write(&path, &text)?;
+        let app = App::start(path.clone(), Arc::new(MemoryBlocklist::default())).await?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let source = format!(
+            "[external_blocklists]\nenabled=true\nsources=['https://{}/']\n",
+            server.local_addr()?
+        );
+        std::fs::write(&path, text.replace(":25565", ":25567") + &source)?;
+        let error = app.reload().await.err().map(|e| e.to_string());
+        assert_eq!(error.as_deref(), Some("listener changes require restart"));
+        let asked = timeout(Duration::from_millis(50), server.accept()).await;
+        assert!(asked.is_err());
+        assert!(app.feeds.state.lock().entries.is_empty());
+        assert!(!app.state.load().config.feed_file().exists());
+        Ok(())
     }
 }

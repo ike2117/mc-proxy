@@ -41,7 +41,7 @@ edition = "2021"
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 toml = "0.8"
 clap = { version = "4", features = ["derive"] }
@@ -119,19 +119,19 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 
 ### External IP/CIDR Blocklist Feeds (L4)
 
-* **Sources:** Support a configurable list of local file paths and/or HTTPS URLs (plain-text lists with one IPv4 or IPv4 CIDR per line, or Spamhaus DROP JSON with one object per line; blank lines, `#` and `;` comments and the JSON metadata line ignored).
-* **Bounded Ingestion (Power of 10):** Enforce a strict max download/file size (e.g., `10 MiB`) and max entry count (e.g., `250,000` CIDRs) per refresh. Invalid lines are logged and skipped without aborting the feed. Reject a source that has invalid lines and no valid entry (an error page), and a download without any entry. A local file may be empty or hold only comments.
+* **Sources:** Support a configurable list of local file paths and/or HTTPS URLs (default: Spamhaus DROP; plain-text lists with one IPv4 or IPv4 CIDR per line, or Spamhaus DROP JSON with one object per line; blank lines, `#` and `;` comments and the JSON metadata line ignored).
+* **Bounded Ingestion (Power of 10):** Enforce a strict max size (`10 MiB`) and entry count (`250,000` CIDRs) over all sources together, including stored copies. Downloads run at the same time, so that a stalled one holds up no other. Together they may hold 20 MiB in memory: each has an equal share of 10 MiB for itself, and they compete for 10 MiB more. Invalid lines are logged and skipped without aborting the feed. Reject a source that has invalid lines and no valid entry (an error page), and a download without any entry. A local file may be empty or hold only comments. Accept only complete downloads: status 200, a body with a declared length or chunked framing, and for JSON as many records as the metadata line says.
 * **CIDR Deduplication & Aggregation (CRITICAL):** Before syncing to `nftables`, convert all parsed IPv4 addresses/CIDRs into inclusive `(start: u32, end: u32)` ranges, sort by `start`, and run a single linear $O(n)$ pass merging any overlapping or adjacent ranges where `next.start <= current.end.saturating_add(1)`. This prevents `nftables` interval-set overlap errors, shrinks the kernel lookup tree, and reduces batch size—with zero recursion.
 * **Atomic Refresh:** A background task refreshes feeds on `refresh_interval_secs` (default `86400`) and on `SIGHUP` / `mc-proxy reload`, then **atomically replaces** the `external_block_v4` `nftables` interval set with the merged ranges so there is never an unprotected window during updates.
-* **Failed Sources (`src/feed_cache.rs`):** Keep the last good copy per source. A failed download never stops startup, a reload or the other sources: log an error, use the last copy or none, and retry after 1 minute, doubling up to 4 hours and never later than the refresh interval. A local file that cannot be used is an operator error: it fails startup and reload, and only a scheduled refresh keeps its last copy. A total over the limits fails a refresh or reload, and at startup leaves out the download that does not fit.
-* **One Download a Day:** Spamhaus asks for no more. Keep downloads, and the time and number of failures, in `feeds/` next to the admin socket (the container's only writable mount), written to a temporary file, synced and renamed. A start or reload uses a copy until it is as old as the refresh interval, and a list from `spamhaus.org` for at least a day. Startup continues the backoff of the previous run, and downloads nothing if it cannot store the result. A reload may retry a failed download once a minute. Never log the query or credentials of a URL. Holding the reload lock, a reload interrupts a scheduled download and then takes over, so the two never download at the same time.
+* **Failed Sources (`src/feed_cache.rs`):** Keep the last good copy per source. A failed download never stops startup, a reload or the other sources: log an error, use the last copy or none, and retry after 1 minute, doubling up to 4 hours and never later than the refresh interval. A local file that cannot be used is an operator error: it fails startup and reload, and only a scheduled refresh keeps its last copy. A new list that exceeds the total limits replaces nothing: the last copy of that source stays, and the other sources are not affected. It is an error if a source then has no list at all, except at startup and in a refresh that has never used that source.
+* **One Download a Day:** Spamhaus asks for no more. Keep everything about the downloads in one file, `<admin socket>.feeds` (the container's only writable mount), written to a temporary file, synced and renamed, and starting with a checksum. Per source it holds the copy in use, a newer download that is not in use yet, and the last attempt. A download is stored at once, but replaces the copy in use only when the config that includes it goes live. Note an attempt as failed before it starts, so that a crash in between counts. Keep an unused source for a day. While the proxy runs, measure time with the monotonic clock. After a restart, a stored time in the future counts as now. A start or reload uses a copy until it is as old as the refresh interval, and a list from `spamhaus.org` for at least a day. Startup continues the backoff of the previous run, and downloads nothing if it cannot store the result. A reload may retry a failed download once a minute. Check every URL when reading the config. Never log the query or credentials of a URL, nor the text at a TOML error. Holding the reload lock, a reload interrupts a scheduled download and then takes over, so the two never download at the same time.
 * **Errors:** A startup error names the file at fault: config, database, local list or admin socket.
 
 ### MaxMind GeoLite2 Country & ASN Filtering (L7 -> L4 Ban)
 
-* **Databases:** While the matching policy is on, load local MaxMind `GeoLite2-Country.mmdb` and `GeoLite2-ASN.mmdb` files via `maxminddb` (kept updated externally via `geoipupdate`, reloaded on `SIGHUP`).
+* **Databases:** While the matching policy is on, load local MaxMind `GeoLite2-Country.mmdb` and `GeoLite2-ASN.mmdb` files via `maxminddb` (kept updated externally via `geoipupdate`, reloaded on `SIGHUP`). The default paths are those in the sample config.
 * **Policy Modes:**
-  * `country_mode`: `"disabled"` | `"allowlist"` | `"blocklist"` against ISO 3166-1 alpha-2 codes (e.g., `["US", "CA"]`).
+  * `country_mode`: `"disabled"` | `"allowlist"` | `"blocklist"` against ISO 3166-1 alpha-2 codes (e.g., `["US", "CA"]`). There is no default list, because it would change whom an existing policy without one bans.
   * `asn_mode`: `"disabled"` | `"allowlist"` | `"blocklist"` against numeric ASNs (e.g., `[14061, 16509]`).
 * **Action on Violation:** On TCP, immediately push the client IP into Tier 1 `banned_v4` with `geoip_ban_ttl_secs` (default `3600`) and silently drop the socket (suppressing `FIN`/`RST`). On UDP, silently drop the datagram without auto-banning.
 * **Precedence Rule:** `allowlist_cidrs` ALWAYS takes precedence over external blocklists, GeoIP, and ASN rules.
@@ -204,7 +204,7 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 ### `SIGHUP` Atomic Config Hot-Reload
 
 * Store live runtime config and GeoIP readers behind `arc_swap::ArcSwap<RuntimeState>`.
-* On `SIGHUP`, parse and validate the entire new `config.toml`, reload `.mmdb` databases and local feeds, and download the external feeds that are due **before** swapping live state:
+* On `SIGHUP`, parse and validate the entire new `config.toml`, reload `.mmdb` databases and local feeds, and download the external feeds that are due **before** swapping live state. Refuse a changed listener before touching any feed:
   * If valid: atomically swap `routes`, `default_backend`, `allowlist_cidrs`, `strict_hostname`, `drop_legacy_ping`, `dry_run`, `[limits]`, `[geoip]`, and `[external_blocklists]` without dropping existing player connections.
   * If invalid: log the validation error and keep the previous known-good config running without crashing.
 * Changes to `listen_addr`, `signaling_routes` or `udp_routes` bind addresses, or `admin_socket` require a full restart (log a warning if changed during reload).
@@ -304,13 +304,13 @@ allowlist_cidrs = ["127.0.0.1/32", "192.168.0.0/16", "10.10.0.0/24"]
 metrics_addr = "127.0.0.1:9090" # Optional Prometheus endpoint
 
 [external_blocklists]
-enabled = true
+enabled = false # true is all it takes to use Spamhaus DROP
 refresh_interval_secs = 86400 # Spamhaus asks for one download a day
 max_entries = 250000
-sources = [
-  "https://www.spamhaus.org/drop/drop_v4.json",
-  # "/etc/mc-proxy/feeds/local_blocklist.txt",
-]
+# sources = [ # The default is the first line
+#   "https://www.spamhaus.org/drop/drop_v4.json",
+#   "/etc/mc-proxy/feeds/local_blocklist.txt",
+# ]
 
 [geoip]
 country_db_path = "/etc/mc-proxy/geoip/GeoLite2-Country.mmdb"
@@ -418,7 +418,7 @@ src/
 ├── roam.rs            # Follows players whose address changes in game
 ├── udp_proxy.rs       # Bounded UDP forwarder (STUN or RakNet validation, TCP-gated voice chat, PPv2 Geyser)
 ├── feeds.rs           # Bounded external IP/CIDR feed fetcher, parser & range aggregator
-├── feed_cache.rs      # Last good copy of each feed in memory and on disk, retry schedule
+├── feed_cache.rs      # Copies and last attempt of each download, in memory and on disk
 ├── geoip.rs           # MaxMind GeoLite2 Country & ASN lookup + policy evaluator
 ├── mc_protocol.rs     # Bounded VarInt, Handshake, Login Start parser + modded hostname normalizer
 ├── ppv2.rs            # 28-byte IPv4 PROXY protocol v2 encoder (TCP STREAM 0x11 & UDP DGRAM 0x12)
