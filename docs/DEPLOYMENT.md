@@ -238,21 +238,20 @@ An error at startup names the file.
 
 ## 8. Test the config
 
-There is no separate check command. Instead, start the proxy for a few seconds in a container without a network. It has its own firewall and ports there and cannot affect the host:
-
 ```sh
-docker run --rm --name mc-proxy-check --network none \
-  --cap-drop ALL --cap-add NET_ADMIN --read-only --tmpfs /run/mc-proxy \
-  -v "$PWD/config:/etc/mc-proxy:ro" -d mc-proxy:local
-sleep 3
-docker logs mc-proxy-check
-docker stop mc-proxy-check
+docker compose run --rm mc-proxy check
 ```
 
-The log must contain `"message":"listening"`. If the container is already gone (`No such container`), the config is wrong. Run the first command again without `-d` to see the error.
+It must print `config config.toml is valid`. Otherwise it prints the error and exits with status 1. The [troubleshooting table](OPERATIONS.md#the-proxy-does-not-start) explains common ones.
 
-* Without a network, downloads of blocklists fail with an error in the log. That is normal here. With blocklists on, `listening` can take up to 25 seconds to appear, so wait longer before `docker logs`.
-* This test works only with `0.0.0.0` or `127.0.0.1` as listen addresses.
+The check reads the config, the GeoIP databases and the local blocklists that are turned on, and looks for listeners that get in each other's way. It does not start the proxy, touch the firewall, open ports or download anything, so it is safe next to a running proxy. It cannot tell whether:
+
+* a port is already used by another program, or a `listen_addr` is not an address of this host
+* `run/` has the right owner
+* the backend can be reached and agrees on the PROXY protocol
+* downloaded blocklists are available, and fit within `max_entries` together with the local ones
+
+Starting the proxy and joining show these.
 
 ## 9. Start in dry-run mode
 
@@ -264,7 +263,7 @@ docker compose logs mc-proxy
 docker compose exec mc-proxy mc-proxy status
 ```
 
-The log must end with `listening`. The status must show `"ok":true` and `"dry_run":true`.
+The log must contain `"message":"listening"`. The status must show `"ok":true` and `"dry_run":true`.
 
 ## 10. Join
 
@@ -312,7 +311,7 @@ curl -m 5 http://<PROXY_PUBLIC_IP>:25565/
 docker compose exec mc-proxy mc-proxy unban <ADDRESS>
 ```
 
-> **Do not point a plain TCP port monitor at the Java port.** A connection that opens and closes without a word counts as malformed and is banned for 30 minutes. Use a monitor that speaks the Minecraft protocol and asks for your hostname, or add its address to `allowlist_cidrs`.
+> **Do not point a plain TCP port monitor at the Java port.** A connection that opens and closes without a word counts as malformed and is banned for 30 minutes. Use a monitor that speaks the Minecraft protocol and asks for your hostname, or add its address to `allowlist_cidrs`. This is on purpose and has no option, because scanners do the same.
 
 ## Upgrade
 
@@ -330,12 +329,21 @@ A restart disconnects Java players and [clears all bans](OPERATIONS.md#reload-an
 3. Compare your config with the [configuration reference](CONFIGURATION.md). The proxy refuses unknown options. If your config is from a version before the signaling gate, also check these:
    * The Bedrock UDP route needs [`require_signaling`](CONFIGURATION.md#the-signaling-gate).
    * Remove old values of `udp_packets_per_sec`, `udp_burst` and `max_udp_sessions_per_ip`. The earlier defaults of 200, 300 and 4 are too low for NetherNet.
-4. Build it, [test the config](#8-test-the-config) with it, and start it:
+4. Build it, and [test the config](#8-test-the-config) with the new version while the old one still runs:
 
    ```sh
    docker compose build
-   docker compose up -d
+   docker compose run --rm mc-proxy check
    ```
+
+5. If the config is valid, start the new version:
+
+   ```sh
+   docker compose up -d
+   docker compose exec mc-proxy mc-proxy --version
+   ```
+
+   The version number changes only with a release, not with every commit.
 
 To go back, set `image: mc-proxy:previous` in `docker-compose.override.yml`, remove `pull_policy` and run `docker compose up -d --no-build`.
 
@@ -351,4 +359,4 @@ Starting the proxy again also replaces a table that was left behind.
 
 ## Run without Docker
 
-`cargo build --release --locked` creates `target/release/mc-proxy`. It needs the `CAP_NET_ADMIN` capability and the `nft` program at exactly `/usr/sbin/nft`. Set `--config` to the full path of the config, and create the directory of `admin_socket` for the user it runs as. The repository has no systemd unit, and this way is less tested.
+`cargo build --release --locked` creates `target/release/mc-proxy`. It needs the `CAP_NET_ADMIN` capability and the `nft` program at exactly `/usr/sbin/nft`. Set `--config` to the full path of the config, test it with `mc-proxy --config FILE check`, and create the directory of `admin_socket` for the user it runs as. The repository has no systemd unit, and this way is less tested.

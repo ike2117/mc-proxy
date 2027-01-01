@@ -58,6 +58,11 @@ pub fn socket() -> PathBuf {
 fn yes() -> bool {
     true
 }
+/// Whether the kernel refuses to open both. A wildcard covers every address.
+fn overlap(a: SocketAddrV4, b: SocketAddrV4) -> bool {
+    let wildcard = a.ip().is_unspecified() || b.ip().is_unspecified();
+    a.port() == b.port() && (wildcard || a.ip() == b.ip())
+}
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Backend {
@@ -140,7 +145,7 @@ impl Config {
                 "invalid backend"
             );
         }
-        c.validate_signaling()?;
+        c.validate_tcp()?;
         c.validate_udp()?;
         c.resolve_signaling();
         Ok(c)
@@ -163,18 +168,19 @@ impl Config {
     pub fn tcp_listeners(&self) -> impl Iterator<Item = SocketAddrV4> + '_ {
         std::iter::once(self.listen_addr).chain(self.signaling_routes.iter().map(|r| r.listen_addr))
     }
-    fn validate_signaling(&self) -> Result<()> {
+    fn validate_tcp(&self) -> Result<()> {
         ensure!(self.signaling_routes.len() <= 64, "too many entries");
-        for (i, r) in self.signaling_routes.iter().enumerate() {
+        for r in &self.signaling_routes {
             ensure!(
                 r.target.port() != 0 && r.listen_addr.port() != 0,
                 "invalid signaling route"
             );
-            // The first i + 1 listeners are the Java port and the routes before this one.
+        }
+        let listeners = self.tcp_listeners().chain(self.metrics_addr);
+        for (i, addr) in listeners.enumerate() {
             ensure!(
-                self.metrics_addr != Some(r.listen_addr)
-                    && !self.tcp_listeners().take(i + 1).any(|a| a == r.listen_addr),
-                "duplicate TCP bind"
+                !self.tcp_listeners().take(i).any(|a| overlap(a, addr)),
+                "duplicate TCP bind {addr}"
             );
         }
         Ok(())
@@ -198,8 +204,9 @@ impl Config {
             ensure!(
                 !self.udp_routes[..i]
                     .iter()
-                    .any(|v| v.listen_addr == u.listen_addr),
-                "duplicate UDP bind"
+                    .any(|v| overlap(v.listen_addr, u.listen_addr)),
+                "duplicate UDP bind {}",
+                u.listen_addr
             );
         }
         Ok(())
@@ -363,6 +370,53 @@ mod tests {
             assert!(!e.contains("hunter2") && !e.contains("user"), "{e}");
             assert!(e.contains(want), "{e:?} lacks {want:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_listeners_are_refused() -> Result<()> {
+        let java =
+            |ip: &str| format!("listen_addr='{ip}:1'\n[routes.test]\ntarget='127.0.0.1:2'\n");
+        let route = |kind: &str, addr: &str| {
+            let gate = if kind == "udp" {
+                "require_active_tcp=true\n"
+            } else {
+                ""
+            };
+            format!(
+                "[[{kind}_routes]]\nname='a'\nlisten_addr='{addr}'\ntarget='127.0.0.1:2'\n{gate}"
+            )
+        };
+        let metrics = format!("metrics_addr='127.0.0.1:1'\n{}", java("0.0.0.0"));
+        for (raw, want) in [
+            (metrics, "duplicate TCP bind 127.0.0.1:1"),
+            (
+                java("0.0.0.0") + &route("signaling", "127.0.0.1:1"),
+                "duplicate TCP bind",
+            ),
+            (
+                java("127.0.0.1") + &route("signaling", "0.0.0.0:1"),
+                "duplicate TCP bind",
+            ),
+            (
+                java("127.0.0.1") + &route("udp", "0.0.0.0:3") + &route("udp", "127.0.0.1:3"),
+                "duplicate UDP bind 127.0.0.1:3",
+            ),
+        ] {
+            let e = Config::parse(&raw).err().context("accepted")?.to_string();
+            assert!(e.contains(want), "{e}");
+        }
+        // Different addresses or protocols can share a port.
+        let good = java("127.0.0.1")
+            + &route("signaling", "127.0.0.2:1")
+            + &route("udp", "0.0.0.0:1")
+            + &route("udp", "127.0.0.1:3")
+            + &route("udp", "127.0.0.2:3");
+        Config::parse(&good)?;
+        // The kernel agrees.
+        let wildcard = std::net::TcpListener::bind("0.0.0.0:0")?;
+        let port = wildcard.local_addr()?.port();
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err());
         Ok(())
     }
 

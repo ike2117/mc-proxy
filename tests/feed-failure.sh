@@ -43,6 +43,11 @@ ready(){
     return 1
 }
 logged(){ docker logs "$id" 2>&1 | grep -c "$1" || true; }
+# The check needs no network, no capability and no writable directory.
+check(){
+    docker run --rm --network none --cap-drop ALL --read-only -v "$dir:/etc/mc-proxy:ro" "$image" check 2>&1
+}
+check | grep '^config config.toml is valid$'
 # A wrong owner or mode stops the proxy, and the error names the file.
 refused(){
     want=$1
@@ -61,6 +66,8 @@ if [ "$(id -u)" != 0 ]; then
         >> "$dir/config.toml"
     refused 'Country database /etc/mc-proxy/GeoLite2-Country.mmdb Caused by: .*Permission denied' \
         --tmpfs /run/mc-proxy
+    if out=$(check); then exit 1; fi
+    echo "$out" | grep 'Country database /etc/mc-proxy/GeoLite2-Country.mmdb'
     chmod 600 "$dir/config.toml"
     refused 'config /etc/mc-proxy/config.toml Caused by: Permission denied' --tmpfs /run/mc-proxy
     chmod 644 "$dir/config.toml"

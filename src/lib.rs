@@ -136,6 +136,7 @@ pub struct App {
     rates: parking_lot::Mutex<Rates>,
     udp: udp_proxy::Quota,
     metrics: metrics::Metrics,
+    outages: proxy::Outages,
     pub stop: CancellationToken,
 }
 impl App {
@@ -180,6 +181,7 @@ impl App {
             rates,
             udp: Default::default(),
             metrics: Default::default(),
+            outages: Default::default(),
             stop: CancellationToken::new(),
         }))
     }
@@ -469,6 +471,13 @@ impl App {
         self.cleanup().await?;
         result
     }
+}
+
+/// Checks the config, its databases and its local blocklists like a start does, without any
+/// effect on the host or a running proxy. Does not look at stored blocklists or download any.
+pub async fn check(path: PathBuf) -> Result<()> {
+    let (config, _) = RuntimeState::read(path, None).await?;
+    config.external_blocklists.check_files().await
 }
 
 // Java first, then the signaling routes in order.

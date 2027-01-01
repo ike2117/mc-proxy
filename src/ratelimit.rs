@@ -1,7 +1,17 @@
 use crate::{config::Limits, proxy::Violation};
 use lru::LruCache;
 use parking_lot::Mutex;
-use std::{collections::HashMap, hash::Hash, net::Ipv4Addr, num::NonZeroUsize, time::Instant};
+use std::{
+    collections::HashMap,
+    hash::Hash,
+    net::Ipv4Addr,
+    num::NonZeroUsize,
+    time::{Duration, Instant},
+};
+
+/// How long the old ping of a client may follow its status request. The client gives up on a
+/// server that does not answer after 30 seconds, and then has to connect again.
+const FALLBACK: Duration = Duration::from_secs(45);
 
 struct Bucket {
     tokens: f64,
@@ -53,6 +63,8 @@ pub struct Rates {
     login: LruCache<Ipv4Addr, Bucket>,
     names: LruCache<String, Bucket>,
     excess: LruCache<Ipv4Addr, Bucket>,
+    // How many old pings to excuse, and until when.
+    fallbacks: LruCache<Ipv4Addr, (usize, Instant)>,
 }
 impl Rates {
     pub fn new(l: &Limits) -> Self {
@@ -65,6 +77,7 @@ impl Rates {
             login: LruCache::new(cap),
             names: LruCache::new(cap),
             excess: LruCache::new(cap),
+            fallbacks: LruCache::new(cap),
         }
     }
     pub fn admit(&mut self, l: &Limits, signaling: bool) -> bool {
@@ -93,6 +106,31 @@ impl Rates {
                 600
             },
         )
+    }
+    /// Notes a status request that may stay without an answer. The Java client then sends the
+    /// ping of Minecraft 1.6 on a new connection, which must not get a player banned.
+    pub fn expect_fallback(&mut self, l: &Limits, ip: Ipv4Addr) {
+        if let Some(cap) = NonZeroUsize::new(l.max_ratelimit_entries) {
+            self.fallbacks.resize(cap)
+        }
+        let now = Instant::now();
+        let (count, until) = self.fallbacks.get_or_insert_mut(ip, || (0, now));
+        if *until <= now {
+            *count = 0;
+        }
+        *count = count.saturating_add(1).min(l.status_burst);
+        *until = now + FALLBACK;
+    }
+    /// Uses up one expected ping, if there is one.
+    pub fn take_fallback(&mut self, ip: Ipv4Addr) -> bool {
+        let Some((count, until)) = self.fallbacks.get_mut(&ip) else {
+            return false;
+        };
+        if *count == 0 || *until <= Instant::now() {
+            return false;
+        }
+        *count -= 1;
+        true
     }
     pub fn check(&mut self, l: &Limits, ip: Ipv4Addr, name: Option<&str>) -> Result<(), Violation> {
         if let Some(name) = name {
@@ -173,5 +211,40 @@ impl Drop for Lease<'_> {
                 debug_assert_eq!(removed, Some(0));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn expected_fallbacks_are_bounded_and_expire() {
+        let l = Limits {
+            max_ratelimit_entries: 2,
+            status_burst: 2,
+            ..Limits::default()
+        };
+        let mut rates = Rates::new(&l);
+        let ip = |n| Ipv4Addr::new(192, 0, 2, n);
+        assert!(!rates.take_fallback(ip(1)));
+        for _ in 0..5 {
+            rates.expect_fallback(&l, ip(1));
+        }
+        assert!(rates.take_fallback(ip(1)) && rates.take_fallback(ip(1)));
+        assert!(!rates.take_fallback(ip(1)) && !rates.take_fallback(ip(2)));
+        // An expired one excuses nothing and does not add up.
+        rates.expect_fallback(&l, ip(1));
+        if let Some((_, until)) = rates.fallbacks.get_mut(&ip(1)) {
+            *until = Instant::now();
+        }
+        assert!(!rates.take_fallback(ip(1)));
+        rates.expect_fallback(&l, ip(1));
+        assert!(rates.take_fallback(ip(1)) && !rates.take_fallback(ip(1)));
+        // The table stays within its limit and forgets the oldest.
+        for n in 1..=3 {
+            rates.expect_fallback(&l, ip(n));
+        }
+        assert_eq!(rates.fallbacks.len(), 2);
+        assert!(!rates.take_fallback(ip(1)) && rates.take_fallback(ip(3)));
     }
 }

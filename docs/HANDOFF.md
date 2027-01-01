@@ -144,7 +144,7 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 ## 7. Minecraft L7 Inspection & Modded Compatibility
 
 * **Inspection Boundary:** Inspect the initial **Handshake packet** (`packet_id == 0x00`) and the **first post-handshake packet** (pre-encryption). Do not MITM or decrypt post-login traffic.
-* **Legacy Ping (`0xFE`):** Distinguish legacy pings from valid modern Handshake lengths of 254, 382 and 510 bytes under the same handshake deadline. If a legacy ping is detected and `drop_legacy_ping == true`, silently drop + ban. With the flag disabled, close unsupported legacy pings without banning. Only `FE`, `FE 01` and `FE 01 FA` are legacy pings. Any other `0xFE` prefix goes through normal frame validation and its bans.
+* **Legacy Ping (`0xFE`):** Distinguish legacy pings from valid modern Handshake lengths of 254, 382 and 510 bytes under the same handshake deadline. If a legacy ping is detected and `drop_legacy_ping == true`, silently drop + ban. With the flag disabled, close unsupported legacy pings without banning. The vanilla client (checked in the bytecode of 1.8.9 to 26.4.1) sends `FE 01 FA` on a new connection whenever a status connection ends without a status response, also after its own read timeout of 30 seconds. So every valid status request excuses one legacy ping from its address for 45 seconds, which is taken back at the end of a connection that the backend has answered, and so does a connection that is dropped for lack of capacity. Note it before the client can see the failure. The table is an LRU of `max_ratelimit_entries` addresses with at most `status_burst` pings each. Only `FE`, `FE 01` and `FE 01 FA` are legacy pings. Any other `0xFE` prefix goes through normal frame validation and its bans.
 * **VarInt Framing:** Read length-prefixed VarInt (max 5 bytes). If declared length > `max_handshake_bytes` (default `512`) or VarInt is malformed, silently drop + ban.
 * **Valid `next_state`:** Accept `1` (Status), `2` (Login), and `3` (Transfer, MC 1.20.5+). Any other value -> silently drop + ban.
 * **Protocol Version Range Filtering:** Each route (and `default_backend`) supports an optional `allowed_protocol_range = [min, max]`. If configured and the handshake's `protocol_version` falls outside `[min, max]`, silently drop + ban.
@@ -171,7 +171,8 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 | Kernel UDP Throttle (Per-IP, `nftables`) | `1000 / s` (burst `2000`) | Silent drop excess UDP packets (no ban) |
 | Handshake Read Timeout | `2500 ms` | Silent drop + **5m** ban |
 | Post-Handshake Stall Timeout | `2000 ms` | Silent drop + **10m** ban |
-| Backend Connect Timeout | `2000 ms` | Fail fast & close client socket (no ban) |
+| Backend Connect Timeout | `2000 ms` | Fail fast & close client socket (no ban). Log the target at most once a minute per backend, for at most 256 backends at a time |
+| Legacy Ping After an Unanswered Status Request | `45 s`, one per request | Close (no ban) |
 | Max Handshake / Login Start Size | `512 B` / `256 B` | Silent drop + **15m** ban |
 | Malformed / Non-MC Garbage | 1st offense | Silent drop + **30m** ban |
 | Protocol Version Out of Range | 1st offense | Silent drop + **30m** ban |
@@ -224,6 +225,7 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
   * Responses (`AdminResponse` tagged enum):
     * `{"ok":true,"data":{...}}`
     * `{"ok":false,"error":"..."}`
+* **Config Check:** `mc-proxy check` reads the config, the enabled databases and the enabled local lists with the code that a start uses, and exits `0` or `1`. It never binds a port, runs `nft`, writes a file or uses the network. It logs to standard error. Listeners that overlap, also through a wildcard address, are config errors.
 * **CLI Subcommands:** The same `mc-proxy` binary acts as the daemon (default / `--config <path>`) and the CLI client (`mc-proxy status`, `mc-proxy ban <ipv4> <ttl_secs> [reason] [--force]`, `mc-proxy unban <ipv4>`, `mc-proxy reload`). `mc-proxy status` exits `0` on `ok: true` and non-zero on failure so it doubles as the container `HEALTHCHECK`.
 
 ---

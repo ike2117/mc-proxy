@@ -4,8 +4,9 @@ use crate::{
     mc_protocol::Frame,
     ppv2, signaling, App, RuntimeState,
 };
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use std::{
+    collections::HashMap,
     io::ErrorKind,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::Arc,
@@ -15,11 +16,43 @@ use tokio::{
     io::{copy_bidirectional, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     task::JoinSet,
-    time::{sleep, timeout},
+    time::{sleep, timeout, Instant},
 };
+
+/// A backend that is down is logged at most this often, however many players try.
+const OUTAGE_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_OUTAGES: usize = 256;
 
 #[derive(Debug)]
 pub struct Violation(pub &'static str, pub u64);
+/// The backends that could not be reached: when that was last logged, and how many failures
+/// have followed without an entry.
+#[derive(Default)]
+pub(crate) struct Outages(parking_lot::Mutex<HashMap<SocketAddrV4, (Instant, u64)>>);
+impl Outages {
+    /// Counts a failure. If it is to be logged, returns how many before it were not.
+    fn note(&self, target: SocketAddrV4) -> Option<u64> {
+        let now = Instant::now();
+        let recent = |at: Instant| now.duration_since(at) < OUTAGE_INTERVAL;
+        let mut map = self.0.lock();
+        if let Some((at, unlogged)) = map.get_mut(&target) {
+            if recent(*at) {
+                *unlogged = unlogged.saturating_add(1);
+                return None;
+            }
+            *at = now;
+            return Some(std::mem::take(unlogged));
+        }
+        if map.len() >= MAX_OUTAGES {
+            map.retain(|_, (at, _)| recent(*at));
+        }
+        if map.len() >= MAX_OUTAGES {
+            return None;
+        }
+        map.insert(target, (now, 0));
+        Some(0)
+    }
+}
 pub(crate) fn ms(n: usize) -> Duration {
     Duration::from_millis(n as u64)
 }
@@ -50,6 +83,9 @@ pub async fn listen(app: Arc<App>, tcp: TcpListener, route: Option<usize>) -> Re
                     let cap = route.map_or(65536, |_| l.max_signaling_connections);
                     if jobs.len() >= cap || !app.rates.lock().admit(l, route.is_some()) {
                         app.metrics.drop_one("global");
+                        if route.is_none() {
+                            app.rates.lock().expect_fallback(l, *peer.ip());
+                        }
                         continue;
                     }
                     let shared = app.clone();
@@ -108,7 +144,13 @@ async fn inspect<'a>(
         c.drop_legacy_ping,
         ms(l.handshake_timeout_ms),
     )
-    .await?;
+    .await
+    .map_err(|violation| {
+        if violation.0 == "legacy" && app.rates.lock().take_fallback(ip) {
+            return Violation("legacy_fallback", 0);
+        }
+        violation
+    })?;
     let (route, status) = first.route(c)?;
     let cap = if status { 5 } else { l.max_login_start_bytes };
     let second = timeout(ms(l.post_handshake_timeout_ms), Frame::read(r, cap))
@@ -149,12 +191,22 @@ pub(crate) async fn deny(
     Ok(())
 }
 pub(crate) async fn connect(
+    app: &App,
     target: SocketAddrV4,
     l: &Limits,
     client: &TcpStream,
 ) -> Result<TcpStream> {
     let wait = ms(l.backend_connect_timeout_ms);
-    let server = timeout(wait, TcpStream::connect(target)).await??;
+    let result = match timeout(wait, TcpStream::connect(target)).await {
+        Ok(result) => result.map_err(anyhow::Error::from),
+        Err(_) => Err(anyhow!("timed out")),
+    };
+    if let Err(error) = &result {
+        if let Some(unlogged) = app.outages.note(target) {
+            tracing::error!(%target, %error, unlogged, "backend unreachable");
+        }
+    }
+    let server = result?;
     tune(client)?;
     tune(&server)?;
     Ok(server)
@@ -175,14 +227,24 @@ async fn handle(app: Arc<App>, mut client: TcpStream, peer: SocketAddrV4) -> Res
     let ip = *peer.ip();
     let packets = match inspect(&app, &s, &mut client, peer).await {
         Ok(p) => p,
-        Err(violation) => return deny(&app, client, ip, violation).await,
+        Err(violation) => {
+            // Closed for lack of room, perhaps before a status request.
+            if matches!(violation, Violation("global" | "concurrent", 0)) {
+                app.rates.lock().expect_fallback(&s.config.limits, ip);
+            }
+            return deny(&app, client, ip, violation).await;
+        }
     };
-    let backend = packets.route;
-    let mut server = connect(backend.target, &s.config.limits, &client).await?;
+    let (backend, status) = (packets.route, packets.status);
+    if status {
+        // Before the client can see that the backend does not answer.
+        app.rates.lock().expect_fallback(&s.config.limits, ip);
+    }
+    let mut server = connect(&app, backend.target, &s.config.limits, &client).await?;
     let Ok(_active) = app.active.acquire(ip, 65536, 65536) else {
         return Ok(());
     };
-    let _voice = if packets.status {
+    let _voice = if status {
         None
     } else {
         let Ok(lease) = app.voice.acquire(ip, 65536, 65536) else {
@@ -196,7 +258,10 @@ async fn handle(app: Arc<App>, mut client: TcpStream, peer: SocketAddrV4) -> Res
     server.write_all(packets.first.raw()).await?;
     server.write_all(packets.second.raw()).await?;
     drop(s);
-    copy_bidirectional(&mut client, &mut server).await?;
+    let (_, answered) = copy_bidirectional(&mut client, &mut server).await?;
+    if status && answered > 0 {
+        app.rates.lock().take_fallback(ip);
+    }
     Ok(())
 }
 
@@ -217,6 +282,25 @@ mod tests {
                 std::io::Error::from_raw_os_error(code).kind()
             ));
         }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn outages_are_logged_once_a_minute_for_each_backend() {
+        let outages = Outages::default();
+        let target = |n: usize| SocketAddrV4::new(Ipv4Addr::LOCALHOST, n as u16);
+        assert_eq!(outages.note(target(0)), Some(0));
+        for _ in 0..1000 {
+            assert_eq!(outages.note(target(0)), None);
+        }
+        // Another backend has its own entry, until there are too many.
+        for n in 1..MAX_OUTAGES {
+            assert_eq!(outages.note(target(n)), Some(0));
+        }
+        assert_eq!(outages.note(target(MAX_OUTAGES)), None);
+        assert_eq!(outages.0.lock().len(), MAX_OUTAGES);
+        tokio::time::advance(OUTAGE_INTERVAL).await;
+        assert_eq!(outages.note(target(0)), Some(1000));
+        assert_eq!(outages.note(target(MAX_OUTAGES)), Some(0));
+        assert_eq!(outages.0.lock().len(), 2);
     }
     #[tokio::test]
     async fn socket_options() -> Result<()> {

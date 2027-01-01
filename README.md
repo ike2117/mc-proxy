@@ -76,6 +76,8 @@ This runs the proxy on your own machine, to see how it behaves. It uses dry-run 
    target/debug/mc-proxy --config run/local.toml
    ```
 
+   To only test a config, add `check` to the last command.
+
 2. In a second terminal, in the same directory, ask for its status and then act like a scanner:
 
    ```sh

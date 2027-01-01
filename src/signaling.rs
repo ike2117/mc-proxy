@@ -172,7 +172,7 @@ pub(crate) async fn handle(
     let Some(route) = s.config.signaling_routes.get(index) else {
         return Ok(());
     };
-    let mut server = connect(route.target, l, &client).await?;
+    let mut server = connect(&app, route.target, l, &client).await?;
     if route.proxy_protocol {
         header(&mut server, &client, peer).await?;
     }

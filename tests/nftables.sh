@@ -156,6 +156,7 @@ docker logs "$proxy" 2>&1 | grep -c 'configuration reloaded' | grep '^2$'
 # Check UDP filtering, port scoping and both meters in the same namespace.
 docker run --rm -i --network "container:$namespace" --cap-drop ALL python:3.13-alpine python - <<'PYTHON'
 import socket
+import time
 
 def sender(ip, kind=socket.SOCK_DGRAM):
     sock = socket.socket(type=kind)
@@ -214,7 +215,15 @@ with sender("127.0.0.5", socket.SOCK_STREAM) as first, sender("127.0.0.5", socke
     packet = bytes([0,253,5,len(host)]) + host + bytes([99,221,1])
     first.sendall(bytes([len(packet)]) + packet + bytes([1,0]))
     assert first.recv(1) == b""
+# The client then sends the ping of Minecraft 1.6, which must not cause a ban either.
+time.sleep(4)  # For the SYN meter
+with sender("127.0.0.5", socket.SOCK_STREAM) as client:
+    client.settimeout(1)
+    client.connect(tcp)
+    client.sendall(bytes([0xfe, 1, 0xfa]))
+    assert client.recv(1) == b"", "the fallback ping should close normally"
 PYTHON
+docker logs "$proxy" 2>&1 | grep '"backend unreachable","target":"127.0.0.1:25566"'
 cli status | grep '"active_bans":1'
 sed -i 's/dry_run=false/dry_run=true/' "$dir/config.toml"
 cli reload

@@ -88,6 +88,7 @@ Allowlisted addresses are never banned, and in dry-run mode nobody is. Then the 
 | `version` | Outside `allowed_protocol_range` | 30 minutes |
 | `username` | Not 3 to 16 letters, digits or underscores | 30 minutes |
 | `legacy` | Server list ping of Minecraft 1.6 or older | 30 minutes, or none with `drop_legacy_ping = false` |
+| `legacy_fallback` | The same ping from a player whose server list request got no answer, see below | none |
 | `oversize` | First or second packet too long | 15 minutes |
 | `login_rate` | Too many logins from the address | 15 minutes |
 | `status_rate` | Too many server list requests from the address | 10 minutes |
@@ -102,6 +103,8 @@ Allowlisted addresses are never banned, and in dry-run mode nobody is. Then the 
 | `signaling_rate`, `signaling_limit` | Too many requests or connections | none |
 | `signaling_http` | A request with faulty or ambiguous HTTP | none |
 | `signaling_idle`, `signaling_closed` | Nothing sent, or closed early | none |
+
+**When the backend is down**, the Java client gets no answer to its server list request, and then tries the ping of Minecraft 1.6. The proxy does not ban that. Each valid request without an answer excuses one such ping from the same address within 45 seconds, and so does each connection that the proxy closed for lack of room. Without such a request before it, the old ping is banned as always.
 
 UDP packets and plain SYN packets never lead to a ban, because their source can be forged.
 
@@ -138,13 +141,16 @@ docker compose logs mc-proxy | grep 'TCP denied'
 | `listening` | The proxy has started. |
 | `TCP denied` | A violation, with `ip` and `reason`. |
 | `automatic bans committed` | Bans are in the kernel, with their `count`. |
+| `backend unreachable` | A Java or signaling backend did not accept a connection, with its `target` and the `error`. See below. |
 | `ban added` | A manual ban. |
 | `ban failed before disconnect`, `automatic bans rejected`, `automatic ban batch failed` | Bans could not be set. Check whether the set is full and whether `nft` works. |
 | `configuration reloaded`, `reload failed` | The result of a reload. A failed `reload` command logs `admin request failed` instead. |
 | `blocklist downloaded`, `blocklist download failed` | A download, with the size of the list or the error and the next attempt. |
 | `blocklists stay as they are` | The new lists are too long together, see [blocklist updates](#blocklist-updates). |
 
-At the default level, a backend that cannot be reached leaves **no** entry. Set [`RUST_LOG`](CONFIGURATION.md#command-line-and-environment) to `info,mc_proxy=debug` to see `TCP closed` with the error.
+`backend unreachable` appears with the first failed connection and then at most once a minute for each `target`, as long as players keep trying. `unlogged` counts the failures since the previous entry. No entry means that nobody tried, or that the backend accepts connections. The proxy does not check backends by itself, and it cannot tell whether a UDP backend is there.
+
+To see why single connections closed, set [`RUST_LOG`](CONFIGURATION.md#command-line-and-environment) to `info,mc_proxy=debug` and look for `TCP closed`.
 
 The Compose file sets no limit for the size of the log. On a busy address, configure [log rotation](https://docs.docker.com/engine/logging/configure/) in Docker.
 
@@ -196,7 +202,7 @@ Look at the log first. `TCP denied` with the address of the player explains most
 
 ### The proxy does not start
 
-Use `docker compose logs mc-proxy`. The cause is often on a line of its own, below `Caused by:`. Outside the image, the wording of some errors differs a little.
+Use `docker compose logs mc-proxy`, or `docker compose run --rm mc-proxy check` to [test the config](DEPLOYMENT.md#8-test-the-config) alone. The cause is often on a line of its own, below `Caused by:`. Outside the image, the wording of some errors differs a little.
 
 | Error | Solution |
 | --- | --- |
@@ -206,6 +212,7 @@ Use `docker compose logs mc-proxy`. The cause is often on a line of its own, bel
 | `config ...: line N: ...` | Fix that line. `unknown field` is a typing mistake or an option of another version. |
 | `missing TCP route` | Add a hostname under `routes`. |
 | `require_signaling needs ...` | The name must match exactly one signaling route, and the UDP route needs `validate_stun = true`. |
+| `duplicate TCP bind` or `duplicate UDP bind` | Two listeners in the config use the same port on the same address. `0.0.0.0` covers every address. |
 | `Address in use` | Another program uses one of the ports. Find it with `sudo ss -lntup`. |
 | `Address not available` | A `listen_addr` is not an address of this host. Behind cloud NAT use `0.0.0.0`. |
 | `nft: ... Operation not permitted` | The container lacks `NET_ADMIN`. Use the supplied Compose file. |
@@ -216,9 +223,9 @@ Use `docker compose logs mc-proxy`. The cause is often on a line of its own, bel
 | --- | --- |
 | Times out, `TCP denied` in the log | Banned. See the [reason](#reasons-and-bans). `hostname` means that they used the IP address or a name that is not in `routes`. |
 | Times out, nothing in the log | The port is closed in a firewall, DNS points elsewhere or has an `AAAA` record, or a blocklist contains the address. An earlier ban also looks like this. |
-| Disconnects at once, nothing in the log | The backend is down or unreachable. From the proxy host, try `nc -vz 10.10.0.2 25566`. |
+| Disconnects at once or after 2 seconds, `backend unreachable` in the log | The backend is down, or the tunnel is. From the proxy host, try `nc -vz 10.10.0.2 25566`. |
 | Disconnects at once, and the backend log shows errors about the connection | `proxy_protocol` does not [match the backend](DEPLOYMENT.md#java). |
-| Everyone is banned as `legacy` after the backend was down | Some clients send the old ping when the normal one fails. Set `drop_legacy_ping = false`. |
+| Players are banned as `legacy` | Something on their network uses a client or status tool for Minecraft 1.6. If an outage of the backend causes it although the proxy [expects the old ping](#reasons-and-bans) then, their address may change between connections. Set `drop_legacy_ping = false`. |
 | Everyone has the same address | Something in front of the proxy hides the real ones. The proxy must see players directly. |
 | The server sees `10.10.0.1` for everyone | The PROXY protocol is off. Vanilla, Forge and NeoForge cannot use it. |
 
@@ -248,7 +255,7 @@ Run `curl http://<PROXY_PUBLIC_IP>:19132/v1/join` from outside first.
 | `status` cannot connect | The proxy is not running, or the command uses the wrong socket. Outside Docker, use `--config` or `--admin-socket`. |
 | A reload fails with `listener changes require restart` | [Restart](#reload-and-restart) instead. |
 | A reload fails because of blocklists | See [blocklist updates](#blocklist-updates). |
-| A server list site shows the server as offline | It is banned. It must use your hostname, and a country filter must let it in. Or add it to `allowlist_cidrs`. |
+| A server list site shows the server as offline | It is banned. It must use your hostname, and a country filter must let it in. Or add it to `allowlist_cidrs`. The same goes for your own monitor: one that only opens the port and closes it is banned as `malformed`. |
 | You banned yourself | `unban` over SSH, which a ban does not affect. |
 
 ## Known limits

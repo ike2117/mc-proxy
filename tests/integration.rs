@@ -537,6 +537,88 @@ async fn legacy_opt_out_and_oversized_login() -> Result<()> {
     s.denied(&large, true).await?;
     s.close().await
 }
+/// The ping that the vanilla client sends after a status request without an answer.
+const FALLBACK: &[u8] =
+    b"\xfe\x01\xfa\0\x0b\0M\0C\0|\0P\0i\0n\0g\0H\0o\0s\0t\0\x07\x7f\0\0\0\0\x63\xdd";
+fn status() -> Vec<u8> {
+    let mut raw = handshake(HOST, 1);
+    raw.extend([1, 0]);
+    raw
+}
+#[tokio::test]
+async fn an_outage_does_not_ban_players_for_the_fallback_ping() -> Result<()> {
+    for accepts in [false, true] {
+        let mut s = Server::run("").await?;
+        if accepts {
+            // The backend takes the connection and closes it without an answer.
+            let (mut c, b) = s.accept(&status(), &s.backend).await?;
+            drop(b);
+            assert!(matches!(
+                timeout(WAIT, c.read(&mut [0])).await?,
+                Ok(0) | Err(_)
+            ));
+            s.denied(FALLBACK, false).await?;
+        } else {
+            let target = s.backend.local_addr()?;
+            drop(std::mem::replace(
+                &mut s.backend,
+                TcpListener::bind(LOCAL).await?,
+            ));
+            assert!(TcpStream::connect(target).await.is_err());
+            // Two players behind one address.
+            s.denied(&status(), false).await?;
+            s.denied(&status(), false).await?;
+            s.denied(FALLBACK, false).await?;
+            s.denied(FALLBACK, false).await?;
+        }
+        // Each request excuses one ping, and nothing else.
+        s.denied(FALLBACK, true).await?;
+        s.close().await?;
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn a_fallback_ping_is_expected_only_without_an_answer() -> Result<()> {
+    // While a backend hangs, the client gives up by itself.
+    let s = Server::run("").await?;
+    let hanging = s.accept(&status(), &s.backend).await?;
+    s.denied(FALLBACK, false).await?;
+    drop(hanging);
+    s.close().await?;
+    // After an answer, and after a failed login, the old ping is an offense.
+    let s = Server::run("").await?;
+    let (mut c, mut b) = s.accept(&status(), &s.backend).await?;
+    b.write_all(b"ok").await?;
+    assert_eq!(timeout(WAIT, c.read_u16()).await??, 0x6f6b);
+    drop(c);
+    // The proxy closes its side once it is done with both.
+    assert_eq!(timeout(WAIT, b.read(&mut [0])).await??, 0);
+    drop(b);
+    active_tcp(&s, 0).await?;
+    drop(s.login().await?);
+    s.denied(FALLBACK, true).await?;
+    s.close().await
+}
+async fn active_tcp(s: &Server, n: usize) -> Result<()> {
+    for _ in 0..200 {
+        if s.app.active.total() == n {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    anyhow::bail!("{} connections are open", s.app.active.total())
+}
+#[tokio::test]
+async fn full_capacity_does_not_ban_players_for_the_fallback_ping() -> Result<()> {
+    let s = Server::run("[limits]\nglobal_conn_per_sec=1").await?;
+    let _pair = s.login().await?;
+    s.denied(&status(), false).await?;
+    sleep(Duration::from_millis(1100)).await;
+    s.denied(FALLBACK, false).await?;
+    sleep(Duration::from_millis(1100)).await;
+    s.denied(FALLBACK, true).await?;
+    s.close().await
+}
 #[tokio::test]
 async fn table_exhaustion_is_not_an_ip_violation() -> Result<()> {
     let s = Server::run("[limits]\nmax_ratelimit_entries=1\nhandshake_timeout_ms=5000").await?;
@@ -831,7 +913,72 @@ async fn startup_errors_name_the_file() -> Result<()> {
         let result = App::start(path.clone(), Arc::new(MemoryBlocklist::default())).await;
         let e = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
         assert!(e.contains(want), "{e:?} lacks {want:?}");
+        // The command finds the same error.
+        let checked = mc_proxy::check(path.clone()).await.err();
+        assert_eq!(checked.map(|e| format!("{e:#}")), Some(e));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn check_reads_everything_and_leaves_no_trace() -> Result<()> {
+    use tokio::process::Command;
+    let dir = tempfile::tempdir()?;
+    let (path, list) = (dir.path().join("proxy.toml"), dir.path().join("list"));
+    // A running proxy has these ports. Checking a config for it must work all the same.
+    let java = TcpListener::bind(LOCAL).await?;
+    let source = TcpListener::bind(LOCAL).await?;
+    let config = format!(
+        r#"listen_addr="{}"
+admin_socket={:?}
+[routes.test]
+target="127.0.0.1:25566"
+[geoip]
+country_db_path="tests/fixtures/GeoLite2-Country.mmdb"
+country_mode="allowlist"
+countries=["US"]
+[external_blocklists]
+enabled=true
+sources=["https://{}/list", {list:?}]
+"#,
+        java.local_addr()?,
+        dir.path().join("run/admin.sock"),
+        source.local_addr()?
+    );
+    fs::write(&path, &config)?;
+    fs::write(&list, "192.0.2.0/24\nnonsense\n")?;
+    let check = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_mc-proxy"));
+        c.arg("--config").arg(&path).arg("check");
+        c
+    };
+    let out = check().output().await?;
+    let (stdout, stderr) = (
+        String::from_utf8(out.stdout)?,
+        String::from_utf8(out.stderr)?,
+    );
+    assert!(out.status.success(), "{stderr}");
+    assert!(stdout.ends_with("is valid\n") && stderr.contains("skipped invalid feed lines"));
+    assert!(timeout(QUIET, source.accept()).await.is_err());
+    assert!(timeout(QUIET, java.accept()).await.is_err());
+    assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+    for (raw, lines, want) in [
+        (config.replace("allowlist", "allow"), "", "line 7: "),
+        (config.clone(), "nonsense", "no valid entry in 1 lines"),
+    ] {
+        fs::write(&path, raw)?;
+        fs::write(&list, lines)?;
+        let out = check().output().await?;
+        let stderr = String::from_utf8(out.stderr)?;
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty() && stderr.contains(want), "{stderr}");
+    }
+    let version = Command::new(env!("CARGO_BIN_EXE_mc-proxy"))
+        .arg("--version")
+        .output()
+        .await?;
+    let want = format!("mc-proxy {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(String::from_utf8(version.stdout)?, want);
     Ok(())
 }
 
@@ -2302,4 +2449,48 @@ async fn a_reload_that_swaps_signaling_names_ends_the_sessions() -> Result<()> {
     g.join("127.0.0.1", "last", "clie").await?;
     assert!(g.arrives(&player, &check("last:clie")).await?.is_some());
     g.s.close().await
+}
+
+#[tokio::test]
+async fn an_unreachable_backend_is_logged_once() -> Result<()> {
+    use tokio::process::Command;
+    let dir = tempfile::tempdir()?;
+    let (path, sock) = (dir.path().join("proxy.toml"), dir.path().join("admin.sock"));
+    let free = || -> Result<SocketAddr> { Ok(std::net::TcpListener::bind(LOCAL)?.local_addr()?) };
+    let (addr, target) = (free()?, free()?);
+    fs::write(
+        &path,
+        format!("listen_addr='{addr}'\nadmin_socket={sock:?}\ndry_run=true\n[routes.\"{HOST}\"]\ntarget='{target}'\n"),
+    )?;
+    let proxy = Command::new(env!("CARGO_BIN_EXE_mc-proxy"))
+        .arg("--config")
+        .arg(&path)
+        .env_remove("RUST_LOG")
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    for _ in 0..200 {
+        if sock.exists() {
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    for _ in 0..5 {
+        let mut c = TcpStream::connect(addr).await?;
+        c.write_all(&status()).await?;
+        let end = timeout(WAIT, c.read(&mut [0])).await?;
+        assert!(matches!(end, Ok(0) | Err(_)));
+    }
+    let pid = proxy.id().ok_or_else(|| anyhow::anyhow!("proxy exited"))?;
+    let kill = Command::new("kill").arg(pid.to_string()).status().await?;
+    assert!(kill.success());
+    let out = timeout(WAIT, proxy.wait_with_output()).await??;
+    let log = String::from_utf8(out.stdout)?;
+    let lines: Vec<_> = log
+        .lines()
+        .filter(|l| l.contains("backend unreachable"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(lines[0].contains(&target.to_string()) && lines[0].contains("refused"));
+    Ok(())
 }

@@ -3,7 +3,7 @@
 #![deny(clippy::all)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use anyhow::{ensure, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use mc_proxy::{
     admin::{self, Request},
     blocklist::nftables::NftablesBlocklist,
@@ -11,15 +11,54 @@ use mc_proxy::{
 };
 use std::{path::PathBuf, sync::Arc};
 use tokio::signal::unix::{signal, SignalKind};
+use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
+#[command(version)]
 struct Args {
     #[arg(long, default_value = "config.toml", global = true)]
     config: PathBuf,
     #[arg(long, global = true)]
     admin_socket: Option<PathBuf>,
     #[command(subcommand)]
-    command: Option<Request>,
+    command: Option<Command>,
+}
+#[derive(Subcommand)]
+enum Command {
+    /// Check the config, its databases and its local blocklists without starting the proxy
+    Check,
+    #[command(flatten)]
+    Admin(Request),
+}
+fn log_filter() -> EnvFilter {
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())
+}
+/// Fails with the same errors as a start.
+async fn check(path: PathBuf) -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .without_time()
+        .with_env_filter(log_filter())
+        .init();
+    mc_proxy::check(path.clone()).await?;
+    println!("config {} is valid", path.display());
+    Ok(())
+}
+async fn admin(args: &Args, cmd: Request) -> Result<()> {
+    let path = args
+        .admin_socket
+        .clone()
+        .or_else(|| {
+            config::Config::read(&args.config)
+                .ok()
+                .map(|c| c.admin_socket)
+        })
+        .unwrap_or_else(config::socket);
+    let reply = admin::client(&path, cmd).await?;
+    println!("{reply}");
+    ensure!(reply["ok"] == true, "admin command failed");
+    Ok(())
 }
 fn main() -> Result<()> {
     let args = Args::parse();
@@ -30,26 +69,15 @@ fn main() -> Result<()> {
     runtime.shutdown_background();
     result
 }
-async fn run(args: Args) -> Result<()> {
-    if let Some(cmd) = args.command {
-        let path = args
-            .admin_socket
-            .or_else(|| {
-                config::Config::read(&args.config)
-                    .ok()
-                    .map(|c| c.admin_socket)
-            })
-            .unwrap_or_else(config::socket);
-        let reply = admin::client(&path, cmd).await?;
-        println!("{reply}");
-        ensure!(reply["ok"] == true, "admin command failed");
-        return Ok(());
+async fn run(mut args: Args) -> Result<()> {
+    match args.command.take() {
+        Some(Command::Check) => return check(args.config).await,
+        Some(Command::Admin(cmd)) => return admin(&args, cmd).await,
+        None => {}
     }
     tracing_subscriber::fmt()
         .json()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
+        .with_env_filter(log_filter())
         .init();
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;

@@ -90,6 +90,14 @@ impl Feeds {
         }
         Ok(())
     }
+    /// Reads the local files as a start would.
+    pub(crate) async fn check_files(&self) -> Result<()> {
+        if self.enabled {
+            let sources = self.split(Duration::from_secs(self.refresh_interval_secs));
+            sources.read_files(&Cache::new()?, Purpose::Startup).await?;
+        }
+        Ok(())
+    }
     /// Loads every source. A failed download never fails the whole: the last good copy of that
     /// source stays in use, if there is one. A local file that cannot be used is an error,
     /// except in a scheduled refresh. If the newest lists do not fit together, a reload fails,

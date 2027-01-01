@@ -40,7 +40,7 @@ In the file, top-level options must come before the first `[section]`.
 | `metrics_addr` | address | none | `"127.0.0.1:9090"` | Prometheus metrics at `/metrics`. Off without it. Only loopback addresses are accepted. |
 | `dry_run` | boolean | `false` | same | `true` bans nobody and leaves nftables alone. Bad connections are still closed and logged. Kernel rate limits and external blocklists do not apply. Use it to try out a config. Switching it clears all bans. |
 | `strict_hostname` | boolean | `true` | same | Only hostnames under `routes` are accepted, and any other is banned. `false` sends them to `default_backend`, so scanners get an answer. Keep `true` to stay hidden. |
-| `drop_legacy_ping` | boolean | `true` | same | Ban addresses that send the server list ping of Minecraft 1.6 and older (`FE`, `FE 01` or `FE 01 FA`). `false` only closes the connection. Some newer clients and status tools try this old ping after the normal one fails, so set it to `false` if players are banned with the reason `legacy`. |
+| `drop_legacy_ping` | boolean | `true` | same | Ban addresses that send the server list ping of Minecraft 1.6 and older (`FE`, `FE 01` or `FE 01 FA`). `false` only closes the connection. Newer clients send this ping too when a normal server list request gets no answer, for example while the backend is down. The proxy expects that and [does not ban them](OPERATIONS.md#reasons-and-bans), so you can leave this on. |
 | `allowlist_cidrs` | list of networks | `[]` | `["127.0.0.1/32", "192.168.0.0/16", "10.10.0.0/24"]` | Networks that are never banned or filtered, see below. At most 65,536. Write single addresses with `/32`. |
 
 **What the allowlist does.** It goes before bans, blocklists, the country and network filters, and the kernel rate limits. Allowlisted addresses may also use voice chat routes without a Java login. Invalid packets and exceeded connection or login limits still close the connection, but without a ban. Add the tunnel network, and monitors that must not be banned. Do not add networks that you do not trust.
@@ -274,9 +274,14 @@ mc-proxy [--config FILE] [--admin-socket PATH] [COMMAND]
 | --- | --- | --- |
 | `--config FILE` | `config.toml` in the current directory. The image uses `/etc/mc-proxy/config.toml` | The config to run with. For a command, the config that names the admin socket. |
 | `--admin-socket PATH` | from the config | For commands only: the socket of the running proxy. Use it if the config no longer parses. If the config cannot be read, the default socket path is used. |
-| `-h`, `--help` | | Shows help. There is no `--version`. |
+| `-h`, `--help` | | Shows help. |
+| `-V`, `--version` | | Shows the version. |
 
-Without a command, the program runs the proxy. The commands talk to a running one:
+Without a command, the program runs the proxy.
+
+`check` tests the config without starting the proxy, touching the firewall or downloading anything. It also opens the GeoIP databases and local blocklists that are turned on. It exits with status 0 if all is well, with 1 and the error if not, and with 2 if the command line itself is wrong. See [Test the config](DEPLOYMENT.md#8-test-the-config) for what it cannot find.
+
+The other commands talk to a running proxy:
 
 | Command | Meaning |
 | --- | --- |
@@ -289,7 +294,7 @@ Without a command, the program runs the proxy. The commands talk to a running on
 
 | Environment variable | Meaning |
 | --- | --- |
-| `RUST_LOG` | How much to log. `info` by default, also in the Compose file. `info,mc_proxy=debug` also shows why single connections closed, such as a backend that refuses them. |
+| `RUST_LOG` | How much to log. `info` by default, also in the Compose file. `info,mc_proxy=debug` also shows why single connections closed. |
 | `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` | The usual variables for an outgoing proxy. They apply only to blocklist downloads. |
 
 Set variables under `environment` in the Compose file, and run `docker compose up -d` to apply them. This restarts the proxy.
