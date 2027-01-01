@@ -112,6 +112,10 @@ impl Roam {
             states: Mutex::default(),
         }
     }
+    /// Whether the session takes part.
+    pub(crate) fn has(&self, id: Id) -> bool {
+        on(&mut self.states.lock(), id).is_some_and(|s| s.leg(id).is_some())
+    }
     /// Whether the datagram is the player's answer to the check that only this path has seen.
     fn answered(&self, id: Id, data: &[u8]) -> Option<Transaction> {
         let password = self.password.as_ref()?;

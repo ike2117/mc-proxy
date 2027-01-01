@@ -18,7 +18,7 @@ Checked on 2026-12-31 against Geyser 2.13.0 build 1360 (`2dd8024`), CloudburstMC
 | --- | --- |
 | Raise the NetherNet session timeout to 90–120 s | Wrong. libjuice sends a consent check every 4–6 s and drops a silent client after 30 s, so a live session is never idle for 30 s. When a client's relay port changes, libjuice moves the route at the next authenticated check, as long as the PPv2 address stays the same. Play resumed after a proxy restart. A longer timeout only keeps dead sessions in the per-IP cap. There is no `session_timeout_secs`. |
 | Existing UDP limits fit | Wrong. One player peaked at 254 upstream packets per second. Three players on one IP lost 922 of 4,962 packets at the default 200/s, and none at 1000/s. |
-| Per-IP session cap not mentioned | Every join uses a new client port. With the default cap of 4, the fifth join within 30 s failed. The sample config uses 16. |
+| Per-IP session cap not mentioned | A join usually comes from a new client port and then opens its own session. With the default cap of 4, the fifth such join within 30 s failed. The sample config uses 16. A join that reuses the address and port of an earlier one takes over its session, see [Fifth Review](#fifth-review). |
 | Geyser protects its own signaling port | Partly. Geyser exempts listed proxies from its limit of 8 connections per address, so mc-proxy has to enforce one (`max_signaling_per_ip`). |
 | Pass TLS through to Geyser in Phase 1 | Without a certificate this only relays a refusal. mc-proxy ends the handshake itself with `FIN`, as Geyser does, and opens no backend connection. HTTPS in Geyser would need passthrough to be added. |
 | Only an `SSLException` triggers the HTTP fallback | Geyser's client library also fell back after a TCP reset. Retail behavior is unknown. |
@@ -148,7 +148,7 @@ Another review, by reading, had five findings. They were checked on 2026-12-31 a
 | Finding | Result |
 | --- | --- |
 | If the only check of a new address or its answer is lost, the address can never be proven | Wrong as stated. libjuice sends the same check again after 0.5, 1, 2, 4, 8 and 16 seconds, and after each check from the client. With the first three checks or answers lost, play resumed after 6 seconds, before and after this change. But there was a related gap: libjuice never checks an address again once it has accepted an answer from there. If the proxy had closed that session in the meantime, the address could not prove itself anymore. Such an address now borrows checks. The proof is the same: a signed answer to a check that went only there. |
-| A new join from the address and port of an earlier one runs on the old session | True. libjuice maps an address to one connection and drops everything else from there until that one is gone. Then it accepts the new join through the old session, which kept the old grant, password and accounting. The proxy now ends the old session when Geyser accepts the new join. Ending it on the check alone would let anyone with a join of their own close a player's session from a forged address. |
+| A new join from the address and port of an earlier one runs on the old session | True. libjuice maps an address to one connection and drops everything else from there until that one is gone. Then it accepts the new join through the old session, which kept the old grant, password and accounting. The proxy ended the old session when Geyser accepted the new join. Since the [Fifth Review](#fifth-review) it hands the session over instead. Ending it on the check alone would let anyone with a join of their own close a player's session from a forged address. |
 | A refused session extends the grant | True. Only a session that opened does. |
 | UDP routes with the same signaling route share the serving session | True. The state is kept per UDP route. |
 | A trial can be confirmed after its second | True. The time is checked with the answer. |
@@ -160,13 +160,13 @@ Another review, by reading, had five findings. They were checked on 2026-12-31 a
 | Address changed twice | Resumed after 6 and 3 seconds | Resumed after at most 3 seconds |
 | Address changed twice, then back to the second one | Resumed | Resumed |
 
-**Not covered:** a new join that Geyser accepts but that has no grant anymore, for example because the table was full, cannot open a session and has to signal again (since [Forged Joins](#forged-joins) it stays on the old session). See [Forged Joins](#forged-joins) for what forged checks could still do at this point.
+**Not covered:** a new join that Geyser accepts but that has no grant anymore, for example because the table was full, cannot open a session and has to signal again. Since the [Fifth Review](#fifth-review) it really stays on the old session. See [Forged Joins](#forged-joins) for what forged checks could still do at this point.
 
 ### Forged Joins
 
 The fourth review left this open: the proxy ended a session when Geyser answered a transaction ID that only a check of another join had used lately. Someone who could read a player's checks and forge the player's address could copy the ID of each check into several checks with another name. These pushed the player's own check out of the four that the proxy remembered, and Geyser's answer to the player then counted as an answer to the other join.
 
-Geyser signs each answer with the server's ICE password of the join that it answers, and every join has its own. The proxy reads that password from the SDP answer, and now ends a session only for an answer signed with the password of another join. In libjuice (`conn_mux.c`), a client address belongs to one connection until that one is gone, so no other join gets an answer there while the player is in game.
+Geyser signs each answer with the server's ICE password of the join that it answers, and every join has its own. The proxy reads that password from the SDP answer, and ends a session (since the [Fifth Review](#fifth-review): hands it over) only for an answer signed with the password of another join. In libjuice (`conn_mux.c`), a client address belongs to one connection until that one is gone, so no other join gets an answer there while the player is in game.
 
 Checked on 2026-12-31 with the same versions and client, before and after the change. The forger sent eight checks with its own valid join and the copied ID after each check of the player.
 
@@ -180,6 +180,52 @@ Checked on 2026-12-31 with the same versions and client, before and after the ch
 **What an attacker would still need:** to end a session this way, an answer with the other join's signature has to arrive from the backend's address at the port that the proxy uses for this session. Replayed checks, forged client addresses and passwords read from the plain HTTP signaling do not produce one. It takes either control of the path between the proxy and the backend, or a player whose connection Geyser has already dropped. The other attacks in [README.md](../README.md#what-an-attacker-can-still-do) remain. Among them, someone who has read the join's password can take over the game once the player's address falls silent or leaves a check unanswered.
 
 **Limit:** the proxy remembers four other joins per session. Someone with at least four valid joins of their own who keeps forging the player's address can push out the player's new join after a quick rejoin. It then stays on the old session, with the old grant and accounting, and cannot follow a change of address until one answer gets through.
+
+### Fifth Review
+
+Three more findings, two of them by reading. All three are true. The first two were reproduced with tests that failed on the version before.
+
+| Finding | Result |
+| --- | --- |
+| A player who moved from A to B and at once joins again from B is locked out for about 30 seconds | True. After a move, the serving session declares A to Geyser, and a second session declares B. Once Geyser accepted the new join, the proxy closed only the first one. B stayed taken, so the player's checks were dropped as `udp_moved` until the second session expired. |
+| The old session is closed even if the grant of the new join is gone | True. The proxy kept the password of the new join but did not look at its grant again. If the grant had expired between the check and Geyser's answer, the old session ended and no new one could open. |
+| Two places still say that every join uses a new client port | True. Corrected in the sample config and in the table above. |
+
+Walking through the other orders of moving, leaving and joining found two more gaps of the same kind. A player who had been away from their first address for longer than the session timeout could neither join again from there nor return to it, because another session still declared that address.
+
+**Design:** these bugs came from closing one session and opening another while the addresses of the two were swapped. The proxy no longer does that:
+
+* Each address that the proxy declares to Geyser has exactly one session and one backend socket.
+* When Geyser accepts a new join with a signed answer, the join takes over the session in place. The socket and the declared address stay. Grant, name, accounting and the state for address changes are replaced.
+* The grant is checked again at that moment, in the same step that takes over the place in the table and in the caps. If any of this fails, the old session stays as it is.
+* A packet from an address that another session still declares is handled through that session.
+
+What may trigger a takeover has not changed: only an answer signed with the password of another join. Forged or repeated checks still cannot end or move the session of a player in game.
+
+`tests/roaming.rs` models how Geyser and libjuice assign addresses and runs 36 journeys (six ways to move, three addresses to join again from, with and without a clean leave) in seven variants, among them expired sessions, copied checks, reload, a changed route and a restart. On the version before, 18 of the 36 plain journeys and 20 of those with expired sessions failed.
+
+Checked live on 2026-12-31 with Paper 26.4.1 build 94, Geyser 2.13.0 build 1360, the client built on the libraries in the Geyser jar, and the release binary for amd64. The times are until the player's own chat message came back.
+
+| Live check | Before | After |
+| --- | --- | --- |
+| Moved, left, joined again at once from the new address | 30.1 seconds | 3.5 seconds |
+| The same after a crash | 31.4 seconds | 25.0 seconds, which is Geyser's own timeout |
+| Moved twice, crashed, joined again from the second address, moved to the first | Disconnected | Resumed after 6.1 seconds |
+| 38 seconds on a second address, then joined again from the first | 32.0 seconds | 3.2 seconds |
+| 38 seconds on a second address, then back to the first | Disconnected | Resumed after 12.5 seconds |
+| Crashed, joined again, grant expired before Geyser accepted (`signaling_grant_ttl_secs = 5`, `signaling_resume_secs = 0`) | Could not join | 25.0 seconds, stayed in game |
+| Crashed, joined again from the same port, moved twice | Worked | Worked |
+| Every check copied from the other addresses | Not run | Worked |
+| Proxy restarted, crashed, joined again, moved twice | Not run | Worked |
+
+In all of these, the test setup repeated an unanswered check of a new connection every 0.4 seconds, as libwebrtc does. libjuice itself pauses for up to 16 seconds. How often retail clients repeat it is unknown.
+
+**Limits:**
+
+* A player who crashes, joins again from another address and within seconds moves to an address that the crashed connection still holds in Geyser can be disconnected, because Geyser then ends the new connection. The proxy cannot prevent this.
+* A join whose grant is gone when Geyser accepts it plays on the old session, with the old grant and accounting, and cannot follow a change of address.
+* The limit of four remembered joins per session from [Forged Joins](#forged-joins) remains.
+
 ---
 
 ## Fact vs. Assumption Separation

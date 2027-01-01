@@ -40,7 +40,8 @@ global_conn_per_sec = 150
 max_concurrent_handshakes_per_ip = 4
 max_ratelimit_entries = 65536
 max_udp_sessions = 4096
-# Every NetherNet join uses a new client port, and a session outlives its player by
+# A NetherNet join usually comes from a new client port and then opens its own session, and
+# so does each address that a player moves to. A session outlives its use by
 # udp_session_timeout_secs. Leave room for a household that reconnects a few times.
 max_udp_sessions_per_ip = 16
 udp_session_timeout_secs = 30

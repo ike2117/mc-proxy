@@ -13,7 +13,7 @@ use tokio::io::Interest;
 
 use crate::{
     config::{Limits, Udp},
-    grants::Ticket,
+    grants::{Candidate, Ticket},
     ppv2,
     roam::{Id, Path},
     stun, App, RuntimeState,
@@ -22,7 +22,7 @@ use anyhow::{ensure, Result};
 use parking_lot::Mutex;
 use socket2::{Domain, Socket, Type};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     net::{Ipv4Addr, SocketAddrV4},
     sync::Arc,
     time::Duration,
@@ -90,6 +90,22 @@ struct Usage {
     resumed: HashMap<usize, HashMap<Box<[u8]>, Resumed>>,
 }
 impl Usage {
+    /// Hands a place on to an address, which may be the same. Changes nothing if that one has
+    /// no place left.
+    fn hand_over(&mut self, share: &mut Share, ip: Ipv4Addr, l: &Limits) -> bool {
+        if matches!(share, Share::Address(owner) if *owner == ip) {
+            return true;
+        }
+        let used = self.addresses.get(&ip).copied().unwrap_or(0);
+        if used >= l.max_udp_sessions_per_ip {
+            return false;
+        }
+        self.remove(share);
+        self.addresses.insert(ip, used + 1);
+        self.total += 1;
+        *share = Share::Address(ip);
+        true
+    }
     fn add(&mut self, ip: Ipv4Addr, l: &Limits) -> bool {
         let used = self.addresses.get(&ip).copied().unwrap_or(0);
         if self.total >= l.max_udp_sessions || used >= l.max_udp_sessions_per_ip {
@@ -199,27 +215,38 @@ struct Trial {
     checks: [Option<stun::Transaction>; 4],
     until: Instant,
 }
-/// The latest other joins with a check that came through a session, by the password that the
-/// backend signs its answers to them with. A new join may come from the address and port of an
-/// earlier one. Geyser drops its checks until the earlier connection is gone, so an answer to
-/// one shows that the session has to make way. The check alone does not, because its source may
-/// be forged. Nor does its transaction ID in an answer, because a forged check can have the same
-/// one as a check of this join. The signature tells whose check the backend has answered.
+/// The latest other joins with a check that came to a session, and the path of that check. A
+/// new join may come from an address that the backend still knows an earlier one by. Geyser
+/// drops its checks until the earlier connection is gone, so an answer to one shows that the
+/// session can go to the new join. The check alone does not, because its source may be forged.
+/// Nor does its transaction ID in an answer, because a forged check can have the same one as a
+/// check of this join. The signature tells whose check the backend has answered.
 #[derive(Default)]
-struct Joins([Option<Arc<[u8]>>; 4]);
+struct Joins([Option<(Candidate, Path)>; 4]);
 impl Joins {
-    /// Each join takes one place, however many checks it sends.
-    fn sent(&mut self, signer: Arc<[u8]>) {
-        if !self.0.iter().flatten().any(|s| *s == signer) {
-            self.0.rotate_right(1);
-            self.0[0] = Some(signer);
+    /// Each join takes one place, however many checks it sends. The latest path counts, but the
+    /// home of the session goes before any other. A client at another path can open a session
+    /// of its own there once this one is at home, while one at home could not. So it does no
+    /// harm if one of the two only copies the checks.
+    fn sent(&mut self, join: Candidate, path: Path, home: Path) {
+        if let Some(known) = self.0.iter_mut().flatten().find(|(j, _)| j.same(&join)) {
+            let path = if known.1 == home { home } else { path };
+            *known = (join, path);
+            return;
         }
+        self.0.rotate_right(1);
+        self.0[0] = Some((join, path));
     }
-    /// Whether the datagram from the backend accepts another join.
-    fn replaced(&self, data: &[u8]) -> bool {
-        let mut signers = self.0.iter().flatten();
-        stun::confirmed(data).is_some() && signers.any(|s| stun::signed(data, s))
+    /// Returns the other join that the datagram from the backend accepts.
+    fn accepted(&self, data: &[u8]) -> Option<(Candidate, Path)> {
+        let mut joins = self.0.iter().flatten();
+        joins.find(|(j, _)| j.accepted(data)).cloned()
     }
+}
+/// A new join that takes over a session, and where its client is.
+struct Heir {
+    ticket: Ticket,
+    path: Path,
 }
 /// What a session holds while it exists.
 struct Admission {
@@ -274,12 +301,12 @@ struct Session {
     // Where the client is. Only the listener changes it.
     path: Mutex<Path>,
     // Where the session was opened from. The backend knows the client by this address, and
-    // would take another one for a new client.
+    // would take another one for a new client. No other session declares it.
     home: Path,
     admission: Mutex<Admission>,
     // The full username of the join, on a route that requires signaling.
     name: Option<Box<[u8]>>,
-    joins: Mutex<Joins>,
+    others: Mutex<Joins>,
     // Keeps the join valid. Resumed sessions have none.
     ticket: Option<Ticket>,
 }
@@ -315,36 +342,67 @@ impl Session {
         }
         *self.last.lock() + ttl
     }
-    async fn reply(&self, app: &Arc<App>, front: &UdpSocket) -> Result<()> {
+    /// Names this session for its player's return to its home while it has another path.
+    fn home_id(&self) -> Id {
+        (self.id.0, self.id.1 + 1)
+    }
+    /// Takes the session out of the game.
+    fn retire(&self) {
+        if let Some(ticket) = &self.ticket {
+            ticket.roam().closed(self.id);
+            ticket.roam().closed(self.home_id());
+        }
+    }
+    /// Lets another join that the backend has accepted here take over, if it may still open a
+    /// session. Otherwise this one stays as it is. Its own join is over at the backend, which
+    /// keeps an address for one connection until that is gone.
+    fn heir(&self, app: &App, data: &[u8]) -> Option<Heir> {
+        let (join, path) = self.others.lock().accepted(data)?;
+        if !allowed(app, &self.route, *path.peer.ip()) {
+            return None;
+        }
+        let state = app.state.load();
+        let l = &state.config.limits;
+        let ticket = app.grants.redeem(&join, l)?;
+        let permit = &mut self.admission.lock().permit;
+        let mut usage = app.udp.0.lock();
+        let place = usage.hand_over(&mut permit.share, ticket.owner(), l);
+        place.then_some(Heir { ticket, path })
+    }
+    /// Runs until the session ends, or until another join takes over.
+    async fn reply(&self, app: &Arc<App>, front: &UdpSocket) -> Result<Option<Heir>> {
         let mut buf = [0; 2049];
         let mut updates = app.reloaded.subscribe();
         loop {
             let state = app.state.load_full();
             if state.config.udp_routes.get(self.id.0) != Some(&self.route) {
-                return Ok(());
+                return Ok(None);
             }
             let ttl = Duration::from_secs(state.config.limits.udp_session_timeout_secs as u64);
             drop(state);
             tokio::select! {
-                _ = app.stop.cancelled() => return Ok(()),
+                _ = app.stop.cancelled() => return Ok(None),
                 changed = updates.changed() => changed?,
                 _ = sleep_until(self.deadline(ttl)) => {
                     if self.deadline(ttl) <= Instant::now() {
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
                 result = self.socket.recv(&mut buf) => {
                     let n = result?;
+                    if n > 2048 {
+                        continue;
+                    }
+                    if let Some(heir) = self.heir(app, &buf[..n]) {
+                        ensure!(respond(front, &buf[..n], heir.path).await? == n);
+                        return Ok(Some(heir));
+                    }
                     let path = *self.path.lock();
-                    if n > 2048 || !allowed(app, &self.route, *path.peer.ip()) {
+                    if !allowed(app, &self.route, *path.peer.ip()) {
                         continue;
                     }
                     if !self.admission.lock().received(&buf[..n]) {
                         continue;
-                    }
-                    // The client repeats the check, which opens a session of the new join.
-                    if self.name.is_some() && self.joins.lock().replaced(&buf[..n]) {
-                        return Ok(());
                     }
                     *self.last.lock() = Instant::now();
                     let to = self.ticket.as_ref().and_then(|t| {
@@ -355,26 +413,40 @@ impl Session {
             }
         }
     }
-    /// Notes a check for another join that may open a session of its own.
-    fn note(&self, app: &App, data: &[u8]) {
+    /// Notes a check for another join that may open a session of its own. Returns whether the
+    /// datagram is one.
+    fn note(&self, app: &App, path: Path, data: &[u8]) -> bool {
         let (Some(name), Some(user)) = (&self.name, stun::binding_request(data)) else {
-            return;
+            return false;
         };
         if user == &name[..] {
-            return;
+            return false;
         }
         let route = signaling_route(&app.state.load(), &self.route);
-        let signer = route.and_then(|r| app.grants.signer(r, user));
-        if let Some(signer) = signer {
-            self.joins.lock().sent(signer);
-        }
+        let join = route.and_then(|r| app.grants.candidate(r, user));
+        let Some(join) = join else {
+            return false;
+        };
+        self.others.lock().sent(join, path, self.home);
+        true
     }
-    async fn send(&self, app: &App, data: &[u8], first: bool) -> Result<()> {
-        ensure!(data.len() <= 2048);
+    /// Whether a datagram that came to the home of this session, which has another path, can be
+    /// of its player. Until they have proven that they are back, nothing of it goes to the
+    /// backend, which would take it for the address that is in use.
+    fn returning(&self, data: &[u8]) -> Option<&Ticket> {
+        let ticket = self.ticket.as_ref()?;
+        let own = stun::binding_request(data).is_some_and(|u| Some(u) == self.name.as_deref());
+        (own || ticket.roam().has(self.home_id())).then_some(ticket)
+    }
+    async fn send(&self, app: &App, path: Path, data: &[u8]) -> Result<()> {
         if !self.admission.lock().sent(data) {
             return Ok(());
         }
-        self.note(app, data);
+        self.note(app, path, data);
+        self.relay(data, false).await
+    }
+    async fn relay(&self, data: &[u8], first: bool) -> Result<()> {
+        ensure!(data.len() <= 2048);
         let mut packet = [0; 2076];
         let payload =
             if self.route.proxy_protocol && (first || self.route.proxy_protocol_per_packet) {
@@ -406,8 +478,9 @@ struct Listener {
     opened: u64,
     // By the current path.
     sessions: HashMap<Path, Arc<Session>>,
-    homes: HashSet<Path>,
-    jobs: JoinSet<Arc<Session>>,
+    // The same ones by home.
+    homes: HashMap<Path, Arc<Session>>,
+    jobs: JoinSet<(Arc<Session>, Option<Heir>)>,
 }
 impl Listener {
     fn new(app: Arc<App>, front: UdpSocket, index: usize) -> Self {
@@ -420,7 +493,7 @@ impl Listener {
             resume_until: Instant::now(),
             opened: 0,
             sessions: HashMap::new(),
-            homes: HashSet::new(),
+            homes: HashMap::new(),
             jobs: JoinSet::new(),
         };
         l.update();
@@ -435,9 +508,7 @@ impl Listener {
         if self.route.as_ref() != route {
             // These sessions are ending, and must not trade places with new ones.
             for s in self.sessions.values().filter(|s| Some(&s.route) != route) {
-                if let Some(ticket) = &s.ticket {
-                    ticket.roam().closed(s.id);
-                }
+                s.retire();
             }
             self.route = route.cloned();
             self.since = Instant::now();
@@ -505,11 +576,13 @@ impl Listener {
         })
     }
     /// Moves the session with the game to the path that the player has moved to, and returns
-    /// it. The two sessions trade places, because the old path may still work.
+    /// it. If that path has a session, the two trade places, because the old path may still
+    /// work.
     fn follow(&mut self, path: Path, id: Id) -> Option<Arc<Session>> {
         let old = self.sessions.values().find(|s| s.id == id).cloned()?;
         let from = std::mem::replace(&mut *old.path.lock(), path);
         debug_assert!(from != path);
+        self.sessions.remove(&from);
         if let Some(new) = self.sessions.insert(path, old.clone()) {
             *new.path.lock() = from;
             self.sessions.insert(from, new);
@@ -520,10 +593,59 @@ impl Listener {
     fn close(&mut self, session: &Session) {
         let removed = self.sessions.remove(&session.path.lock());
         debug_assert!(removed.is_some_and(|s| s.id == session.id));
-        self.homes.remove(&session.home);
-        if let Some(ticket) = &session.ticket {
-            ticket.roam().closed(session.id);
+        let removed = self.homes.remove(&session.home);
+        debug_assert!(removed.is_some_and(|s| s.id == session.id));
+        session.retire();
+    }
+    /// Ends a session, or gives its place, backend socket and home to the join that the backend
+    /// has accepted there. A second socket would leave the home to whichever sent last.
+    fn end(&mut self, session: Arc<Session>, heir: Option<Heir>) {
+        self.close(&session);
+        // Nothing else holds the session anymore.
+        let (Some(heir), Some(old)) = (heir, Arc::into_inner(session)) else {
+            return;
+        };
+        // The route may have changed, or the client may have a session again.
+        let current = self.route.as_ref() == Some(&old.route);
+        if !current || self.sessions.contains_key(&heir.path) {
+            return;
         }
+        let id = self.next_id();
+        self.start(Session {
+            id,
+            last: Mutex::new(Instant::now()),
+            path: Mutex::new(heir.path),
+            name: Some(heir.ticket.name().into()),
+            others: Mutex::default(),
+            ticket: Some(heir.ticket),
+            ..old
+        });
+    }
+    /// Each session has two, see home_id().
+    fn next_id(&mut self) -> Id {
+        self.opened += 2;
+        (self.index, self.opened)
+    }
+    fn start(&mut self, mut session: Session) {
+        session.ticket.iter_mut().for_each(Ticket::opened);
+        let path = *session.path.lock();
+        if let Some(ticket) = &session.ticket {
+            let moved = ticket.roam().sent(session.id, path, &[]);
+            debug_assert!(moved.is_none());
+        }
+        let session = Arc::new(session);
+        let previous = self.sessions.insert(path, session.clone());
+        debug_assert!(previous.is_none());
+        let previous = self.homes.insert(session.home, session.clone());
+        debug_assert!(previous.is_none());
+        let (app, front) = (self.app.clone(), self.front.clone());
+        self.jobs.spawn(async move {
+            let heir = session.reply(&app, &front).await.unwrap_or_else(|e| {
+                tracing::debug!(%e,"UDP session ended");
+                None
+            });
+            (session, heir)
+        });
     }
     /// Sends a datagram through the open session of its path, if there is one.
     async fn pass(&mut self, r: &Udp, path: Path, data: &[u8]) -> Option<Result<()>> {
@@ -533,10 +655,34 @@ impl Listener {
         }
         let moved = |t: &Ticket| t.roam().sent(s.id, path, data);
         let Some(id) = s.ticket.as_ref().and_then(moved) else {
-            return Some(s.send(&self.app, data, false).await);
+            return Some(s.send(&self.app, path, data).await);
         };
         let s = self.follow(path, id)?;
-        Some(s.send(&self.app, data, false).await)
+        Some(s.send(&self.app, path, data).await)
+    }
+    /// Takes a datagram from an address that a session declares to the backend but has left. A
+    /// second session from there would take the game back, to where a copied check may have
+    /// come from. So everything goes through the one that there is.
+    async fn revisit(&mut self, r: &Udp, path: Path, data: &[u8]) -> Option<Result<()>> {
+        let s = self.homes.get(&path)?.clone();
+        if &s.route != r {
+            return Some(Ok(()));
+        }
+        if s.note(&self.app, path, data) {
+            return Some(s.relay(data, false).await);
+        }
+        let ticket = s.returning(data);
+        let moved = ticket.and_then(|t| t.roam().sent(s.home_id(), path, data));
+        let (Some(ticket), Some(id)) = (ticket, moved) else {
+            self.app.metrics.drop_one("udp_moved");
+            return Some(Ok(()));
+        };
+        // The path that the player has left has no session now.
+        ticket.roam().closed(s.home_id());
+        let Some(serving) = self.follow(path, id) else {
+            return Some(Ok(()));
+        };
+        Some(serving.send(&self.app, path, data).await)
     }
     async fn forward(&mut self, path: Path, data: &[u8]) -> Result<()> {
         let state = self.app.state.load_full();
@@ -549,11 +695,8 @@ impl Listener {
         if let Some(sent) = self.pass(r, path, data).await {
             return sent;
         }
-        // The session of a player who has moved on still uses this address at the backend. A
-        // second one would take the game back, to where a copied check may have come from.
-        if self.homes.contains(&path) {
-            self.app.metrics.drop_one("udp_moved");
-            return Ok(());
+        if let Some(sent) = self.revisit(r, path, data).await {
+            return sent;
         }
         let (admission, ticket) = match self.admit(&state, r, ip, data) {
             Ok(admission) => admission,
@@ -564,8 +707,8 @@ impl Listener {
         };
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
         socket.connect(r.target).await?;
-        let mut session = Session {
-            id: (self.index, self.opened),
+        let session = Session {
+            id: self.next_id(),
             socket,
             last: Mutex::new(Instant::now()),
             route: r.clone(),
@@ -573,28 +716,13 @@ impl Listener {
             home: path,
             admission: Mutex::new(admission),
             name: join_name(r, data),
-            joins: Mutex::default(),
+            others: Mutex::default(),
             ticket,
         };
-        self.opened += 1;
-        session.send(&self.app, data, true).await?;
-        session.ticket.iter_mut().for_each(Ticket::opened);
-        let session = Arc::new(session);
-        let previous = self.sessions.insert(path, session.clone());
-        debug_assert!(previous.is_none());
-        self.homes.insert(path);
-        if let Some(ticket) = &session.ticket {
-            let moved = ticket.roam().sent(session.id, path, data);
-            debug_assert!(moved.is_none());
-        }
-        let app = self.app.clone();
-        let front = self.front.clone();
-        self.jobs.spawn(async move {
-            if let Err(e) = session.reply(&app, &front).await {
-                tracing::debug!(%e,"UDP session ended")
-            }
-            session
-        });
+        // A trial remembers this check.
+        session.admission.lock().sent(data);
+        session.relay(data, true).await?;
+        self.start(session);
         Ok(())
     }
 }
@@ -611,7 +739,8 @@ pub async fn listen(app: Arc<App>, front: UdpSocket, index: usize) -> Result<()>
                 l.update();
             }
             Some(done) = l.jobs.join_next() => {
-                l.close(&*done?);
+                let (session, heir) = done?;
+                l.end(session, heir);
             }
             result = receive(&l.front, &mut buf) => {
                 let (n,peer,dst) = match result {
@@ -701,7 +830,7 @@ mod tests {
     use super::*;
     use crate::{
         blocklist::memory::MemoryBlocklist,
-        grants::Join,
+        grants::{Grants, Join},
         roam::tests::{message, signed, PASSWORD},
     };
 
@@ -733,12 +862,7 @@ mod tests {
         let firewall = Arc::new(MemoryBlocklist::default());
         let app = App::start("config/config.toml".into(), firewall).await?;
         app.state.store(Arc::new(state(&app, target).await?));
-        let sdp = |name| {
-            let password = String::from_utf8_lossy(PASSWORD);
-            format!("m=1\na=ice-ufrag:{name}\na=ice-pwd:{password}\n")
-        };
-        let join = Join::new(sdp("clie").as_bytes(), sdp("serv").as_bytes());
-        let join = join.ok_or_else(|| anyhow::anyhow!("no join"))?;
+        let join = join("serv", PASSWORD).ok_or_else(|| anyhow::anyhow!("no join"))?;
         let limits = app.state.load().config.limits.clone();
         app.grants.insert(0, &join, Ipv4Addr::LOCALHOST, &limits);
         let front = bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
@@ -787,21 +911,91 @@ mod tests {
         }
         Ok(())
     }
+    fn join(server: &str, signer: &[u8]) -> Option<Join> {
+        let sdp = |name, password| {
+            let password = String::from_utf8_lossy(password);
+            format!("m=1\na=ice-ufrag:{name}\na=ice-pwd:{password}\n")
+        };
+        let (offer, answer) = (sdp("clie", PASSWORD), sdp(server, signer));
+        Join::new(offer.as_bytes(), answer.as_bytes())
+    }
     #[test]
-    fn only_an_answer_to_another_join_replaces_a_session() {
+    fn a_place_is_handed_over_as_a_whole() -> Result<()> {
+        let (a, b) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2));
+        let l = Limits {
+            max_udp_sessions: 4,
+            max_udp_sessions_per_ip: 1,
+            ..Default::default()
+        };
+        let mut usage = Usage::default();
+        let resumed = usage.resume(0, b"serv", true, &l);
+        resumed.map_err(anyhow::Error::msg)?;
+        let mut share = Share::Resumed {
+            route: 0,
+            server: b"serv"[..].into(),
+            confirmed: false,
+        };
+        usage.confirm(&mut share);
+        assert!(usage.add(a, &l));
+        // No place left there, so nothing changes.
+        assert!(!usage.hand_over(&mut share, a, &l));
+        assert_eq!((usage.total, usage.resuming), (2, 1));
+        // The second time it stays where it is, although that address has no other place.
+        for _ in 0..2 {
+            assert!(usage.hand_over(&mut share, b, &l));
+            assert_eq!((usage.total, usage.resuming), (2, 0));
+            assert_eq!(usage.addresses, HashMap::from([(a, 1), (b, 1)]));
+        }
+        assert!(usage.resumed.values().all(HashMap::is_empty));
+        usage.remove(&share);
+        assert_eq!((usage.total, usage.addresses.len()), (1, 1));
+        Ok(())
+    }
+    #[tokio::test(start_paused = true)]
+    async fn only_an_answer_to_another_join_names_an_heir() -> Result<()> {
+        let (grants, l) = (Grants::default(), Limits::default());
+        let candidate = |server: &str, signer: &[u8]| {
+            let join = join(server, signer)?;
+            grants.insert(0, &join, Ipv4Addr::LOCALHOST, &l);
+            grants.candidate(0, format!("{server}:clie").as_bytes())
+        };
+        let missing = || anyhow::anyhow!("no candidate");
+        let path = |port| Path {
+            peer: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+            dst: Ipv4Addr::LOCALHOST,
+        };
         let (next, own) = (PASSWORD, b"another password 012345");
         let mut joins = Joins::default();
-        assert!(!joins.replaced(&signed(1, next)));
-        joins.sent(next.into());
+        assert!(joins.accepted(&signed(1, next)).is_none());
+        let home = path(4);
+        joins.sent(candidate("next", next).ok_or_else(missing)?, path(1), home);
         // Neither a request, nor an answer without a signature or to a check of this join.
         for data in [message(0, 0, 1), message(1, 0, 1), signed(1, own)] {
-            assert!(!joins.replaced(&data));
+            assert!(joins.accepted(&data).is_none());
         }
         // Checks of a few others do not crowd it out, however many there are.
-        for i in 0..99u8 {
-            joins.sent([i % 3; 22][..].into());
+        let others = ["evi1", "evi2", "evi3"].map(|name| candidate(name, &[b'x'; 22]));
+        for other in others.iter().flatten().cycle().take(99) {
+            joins.sent(other.clone(), path(2), home);
         }
-        assert!(joins.replaced(&signed(1, next)));
+        let heir = joins.accepted(&signed(1, next));
+        assert_eq!(heir.map(|(_, path)| path), Some(path(1)));
+        // The latest check says where the client is, but one from the home counts for good.
+        for (from, expected) in [(path(3), path(3)), (home, home), (path(3), home)] {
+            let next = grants.candidate(0, b"next:clie").ok_or_else(missing)?;
+            joins.sent(next, from, home);
+            let heir = joins.accepted(&signed(1, PASSWORD));
+            assert_eq!(heir.map(|(_, path)| path), Some(expected));
+        }
+        let (heir, _) = joins.accepted(&signed(1, next)).ok_or_else(missing)?;
+        // By now the join may be too old, or another one of the same name.
+        assert!(grants.redeem(&heir, &l).is_some());
+        let ttl = Duration::from_secs(l.signaling_grant_ttl_secs as u64);
+        tokio::time::advance(ttl).await;
+        assert!(grants.redeem(&heir, &l).is_none());
+        assert!(candidate("next", next).is_some());
+        assert!(grants.redeem(&heir, &l).is_none());
+        Ok(())
     }
     #[tokio::test]
     async fn a_session_that_a_reload_ends_does_not_trade_places() -> Result<()> {

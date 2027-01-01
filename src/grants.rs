@@ -1,7 +1,7 @@
 //! Joins seen on a signaling route. ICE names both sides of a join in every check
 //! (`server_ufrag:client_ufrag`), so a UDP route can tell a player's first datagram from a
 //! forged one without comparing addresses, which may differ between TCP and UDP.
-use crate::{config::Limits, roam::Roam};
+use crate::{config::Limits, roam::Roam, stun};
 use parking_lot::Mutex;
 use std::{cmp::Reverse, collections::HashMap, net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::time::Instant;
@@ -20,7 +20,7 @@ struct Grant {
     order: u64,
     life: Mutex<Life>,
     // What the backend signs its answers to this join with.
-    signer: Option<Arc<[u8]>>,
+    signer: Option<Box<[u8]>>,
     roam: Roam,
 }
 impl Grant {
@@ -61,6 +61,10 @@ impl Ticket {
     pub(crate) fn owner(&self) -> Ipv4Addr {
         self.grant.owner
     }
+    /// The full username of the join.
+    pub(crate) fn name(&self) -> &[u8] {
+        &self.grant.name
+    }
     pub(crate) fn roam(&self) -> &Roam {
         &self.grant.roam
     }
@@ -73,6 +77,22 @@ impl Drop for Ticket {
         if self.opened {
             life.until = Instant::now() + self.ttl;
         }
+    }
+}
+/// A join that may take over a session of another one. It does not keep the grant valid, or
+/// forged checks could do that.
+#[derive(Clone)]
+pub(crate) struct Candidate(Arc<Grant>);
+impl Candidate {
+    /// Whether the datagram is an answer of the backend to this join.
+    pub(crate) fn accepted(&self, data: &[u8]) -> bool {
+        let signer = self.0.signer.as_ref();
+        stun::confirmed(data).is_some() && signer.is_some_and(|s| stun::signed(data, s))
+    }
+    /// Whether both have the same name on one signaling route.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        debug_assert!(self.0.route == other.0.route);
+        self.0.name == other.0.name
     }
 }
 /// Holds every grant twice: by route and name for a lookup, and by owner for the limits.
@@ -200,12 +220,18 @@ impl Grants {
         let valid = grant.valid(Instant::now());
         valid.then(|| Ticket::new(grant.clone(), ttl(l)))
     }
-    /// Returns the password that the backend signs its answers to a valid join with. Does not
-    /// allocate either.
-    pub(crate) fn signer(&self, route: usize, name: &[u8]) -> Option<Arc<[u8]>> {
+    /// Returns a valid join whose answers can be recognized. Does not allocate either.
+    pub(crate) fn candidate(&self, route: usize, name: &[u8]) -> Option<Candidate> {
         let table = self.0.lock();
         let grant = table.get(route, name)?;
-        grant.signer.clone().filter(|_| grant.valid(Instant::now()))
+        let usable = grant.signer.is_some() && grant.valid(Instant::now());
+        usable.then(|| Candidate(grant.clone()))
+    }
+    /// Lets the join open a session if it still may. It may have expired or made room for
+    /// another one since its check.
+    pub(crate) fn redeem(&self, join: &Candidate, l: &Limits) -> Option<Ticket> {
+        let ticket = self.find(join.0.route, &join.0.name, l)?;
+        Arc::ptr_eq(&ticket.grant, &join.0).then_some(ticket)
     }
 }
 fn ttl(l: &Limits) -> Duration {

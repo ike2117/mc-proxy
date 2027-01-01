@@ -1825,15 +1825,46 @@ async fn a_new_join_on_the_same_port_gets_its_own_session() -> Result<()> {
         }
     }
     let accepted = signed_with(&again, &backend_password("next"));
-    assert!(!reaches(&g, first, &accepted, &player).await?);
-    assert_eq!(g.sessions().await?, 0);
-    // The client repeats the check, and the address that signaled this join pays.
-    let second = g.arrives(&player, &again).await?;
-    assert!(second.is_some_and(|s| s != first));
+    assert!(reaches(&g, first, &accepted, &player).await?);
+    // The new join goes on with the backend socket, and the address that signaled it pays.
+    assert_eq!(g.sessions().await?, 1);
+    assert_eq!(g.arrives(&player, &again).await?, Some(first));
     let other = g.sender("127.0.0.9").await?;
     assert!(g.arrives(&other, &check("next:clie")).await?.is_none());
     assert!(g.arrives(&other, &check("serv:clie")).await?.is_some());
     g.s.close().await
+}
+/// The backend accepts a new join that cannot have a session of its own anymore.
+#[tokio::test]
+async fn a_session_stays_if_the_new_join_cannot_replace_it() -> Result<()> {
+    for (limits, pause) in [
+        ("signaling_grant_ttl_secs=1", 1100),
+        ("max_signaling_grants_per_ip=1", 0),
+        ("max_udp_sessions_per_ip=1", 0),
+    ] {
+        let g = Gate::run(&format!("{STRICT}\n{limits}")).await?;
+        g.join("127.0.0.1", "serv", "clie").await?;
+        let player = g.sender("127.0.0.9").await?;
+        let first = g.arrives(&player, &check("serv:clie")).await?;
+        let relay = first.ok_or_else(|| anyhow::anyhow!("no session"))?;
+        g.join("127.0.0.2", "next", "clie").await?;
+        let again = check("next:clie");
+        assert_eq!(g.arrives(&player, &again).await?, first);
+        // It is too old, or it has to make room for another one, or that one has the only place.
+        sleep(Duration::from_millis(pause)).await;
+        g.join("127.0.0.2", "more", "clie").await?;
+        let other = g.sender("127.0.0.8").await?;
+        assert!(g.arrives(&other, &check("more:clie")).await?.is_some());
+        let accepted = signed_with(&again, &backend_password("next"));
+        for _ in 0..2 {
+            assert!(reaches(&g, relay, &accepted, &player).await?);
+            assert!(reaches(&g, relay, &[23], &player).await?);
+        }
+        assert_eq!(g.arrives(&player, &check("serv:clie")).await?, first);
+        assert_eq!(g.sessions().await?, 2);
+        g.s.close().await?;
+    }
+    Ok(())
 }
 /// Someone with a join of their own reads the player's check and forges the player's address.
 #[tokio::test]
@@ -1909,5 +1940,104 @@ async fn a_player_cannot_move_to_a_blocked_address() -> Result<()> {
     assert!(reaches(&g, first, &[23], &old).await?);
     new.send(&signed(&request)).await?;
     assert!(reaches(&g, first, &[23], &new).await?);
+    g.s.close().await
+}
+/// Moves the player of `readdressed` to the second address.
+async fn moved(g: &Gate) -> Result<[(UdpSocket, SocketAddr); 2]> {
+    let [(old, first), (new, second)] = readdressed(g).await?;
+    let request = check("clie:serv");
+    assert!(reaches(g, second, &request, &new).await?);
+    assert_eq!(passes(g, &new, &signed(&request)).await?, Some(first));
+    assert!(reaches(g, first, &[23], &new).await?);
+    Ok([(old, first), (new, second)])
+}
+/// Returns the proxy's socket if the datagram arrives, whatever address it declares.
+async fn passes(g: &Gate, from: &UdpSocket, data: &[u8]) -> Result<Option<SocketAddr>> {
+    from.send(data).await?;
+    let mut buf = [0; 256];
+    let got = timeout(QUIET, g.udp.recv_from(&mut buf)).await;
+    let Ok(got) = got else { return Ok(None) };
+    let (n, relay) = got?;
+    assert_eq!(&buf[28..n], data);
+    Ok(Some(relay))
+}
+#[tokio::test]
+async fn a_player_who_has_moved_can_join_again_at_once() -> Result<()> {
+    let g = Gate::run(STRICT).await?;
+    let [(old, first), (new, second)] = moved(&g).await?;
+    g.join("127.0.0.2", "next", "clie").await?;
+    let again = check("next:clie");
+    // The backend knows each address by the other one.
+    for (player, relay) in [(&new, first), (&old, second)] {
+        assert_eq!(passes(&g, player, &again).await?, Some(relay));
+        let accepted = signed_with(&again, &backend_password("next"));
+        assert!(reaches(&g, relay, &accepted, player).await?);
+        // The next check arrives, without a wait for the other session to expire.
+        assert_eq!(passes(&g, player, &again).await?, Some(relay));
+        assert!(reaches(&g, relay, &[23], player).await?);
+    }
+    assert_eq!(g.sessions().await?, 2);
+    g.s.close().await
+}
+/// The address that the game started from, after its session has ended.
+#[tokio::test]
+async fn the_first_address_stays_usable_during_the_game() -> Result<()> {
+    let g = Gate::run(&format!("{STRICT}\nudp_session_timeout_secs=1")).await?;
+    let [(old, first), (new, _)] = moved(&g).await?;
+    for _ in 0..8 {
+        sleep(Duration::from_millis(200)).await;
+        assert!(reaches(&g, first, &[23], &new).await?);
+    }
+    assert_eq!(g.sessions().await?, 1);
+    // Nothing of this join passes, nor of one that the proxy does not know.
+    for copy in [&check("serv:clie")[..], &[23], &check("none:clie")] {
+        assert!(passes(&g, &old, copy).await?.is_none());
+        assert!(reaches(&g, first, &[23], &new).await?);
+    }
+    // Another join gets to the backend, which does not answer while the game is there.
+    g.join("127.0.0.2", "next", "clie").await?;
+    assert_eq!(passes(&g, &old, &check("next:clie")).await?, Some(first));
+    assert!(reaches(&g, first, &[23], &new).await?);
+    // The player comes back, and has to prove it. The new address has been silent for long.
+    let mut request = check("clie:serv");
+    assert!(passes(&g, &old, &check("serv:clie")).await?.is_none());
+    assert!(reaches(&g, first, &request, &old).await?);
+    assert!(passes(&g, &old, &success(&request)).await?.is_none());
+    assert!(reaches(&g, first, &[23], &new).await?);
+    assert_eq!(passes(&g, &old, &signed(&request)).await?, Some(first));
+    assert!(reaches(&g, first, &[23], &old).await?);
+    assert_eq!(g.sessions().await?, 1);
+    // The address in between is free, and the way back there is as before.
+    let second = passes(&g, &new, &check("serv:clie")).await?;
+    let second = second.ok_or_else(|| anyhow::anyhow!("no session"))?;
+    assert_ne!(second, first);
+    request[19] ^= 1;
+    assert!(reaches(&g, second, &request, &new).await?);
+    for _ in 0..3 {
+        sleep(Duration::from_millis(350)).await;
+        assert!(reaches(&g, first, &[23], &old).await?);
+        assert!(reaches(&g, second, &request, &new).await?);
+    }
+    assert_eq!(passes(&g, &new, &signed(&request)).await?, Some(first));
+    assert!(reaches(&g, first, &[23], &new).await?);
+    g.s.close().await
+}
+#[tokio::test]
+async fn a_new_join_takes_over_the_address_that_the_game_started_from() -> Result<()> {
+    let g = Gate::run(&format!("{STRICT}\nudp_session_timeout_secs=1")).await?;
+    let [(old, first), (new, _)] = moved(&g).await?;
+    for _ in 0..8 {
+        sleep(Duration::from_millis(200)).await;
+        assert!(reaches(&g, first, &[23], &new).await?);
+    }
+    g.join("127.0.0.2", "next", "clie").await?;
+    let again = check("next:clie");
+    assert_eq!(passes(&g, &old, &again).await?, Some(first));
+    let accepted = signed_with(&again, &backend_password("next"));
+    assert!(reaches(&g, first, &accepted, &old).await?);
+    assert!(reaches(&g, first, &[23], &old).await?);
+    assert_eq!(passes(&g, &old, &[23]).await?, Some(first));
+    // The address that the earlier game was at is free.
+    assert!(g.arrives(&new, &check("next:clie")).await?.is_some());
     g.s.close().await
 }
