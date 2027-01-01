@@ -206,7 +206,7 @@ The sample sets every limit to its default, so you can leave out the whole secti
 | `max_signaling_grants_per_ip` | 16 | The same by address | Raise it together with `max_udp_sessions_per_ip`. |
 | `signaling_resume_secs` | 30, from 0 to 300 | How long players in game may [continue after a proxy restart](OPERATIONS.md#bedrock-sessions) | `0` turns this off. Every Bedrock player then has to join again after a restart. |
 
-**If you raise `global_conn_per_sec` beyond about 230**, short connections can use up half of the local ports that Linux offers for connections to one backend, because it keeps each port for 60 seconds. New connections then become slow. Setting `net.ipv4.tcp_tw_reuse = 1` on the proxy host avoids this, but applies to all outgoing connections of the host. See [deploy/99-mc-proxy.conf](../deploy/99-mc-proxy.conf).
+**If you raise `global_conn_per_sec` beyond about 230**, short connections can use up the local ports for one backend. Linux offers 28,232 of them by default and keeps each for 60 seconds after the connection. In a measurement, new connections became slow above about 235 per second to one backend, when half of the ports were in use, and failed above about 470 per second. The proxy then logs [`no local port for backend`](OPERATIONS.md#logs). Setting `net.ipv4.tcp_tw_reuse = 1` on the proxy host avoids this, but applies to all outgoing connections of the host. See [deploy/99-mc-proxy.conf](../deploy/99-mc-proxy.conf).
 
 ## `geoip`
 

@@ -142,13 +142,14 @@ docker compose logs mc-proxy | grep 'TCP denied'
 | `TCP denied` | A violation, with `ip` and `reason`. |
 | `automatic bans committed` | Bans are in the kernel, with their `count`. |
 | `backend unreachable` | A Java or signaling backend did not accept a connection, with its `target` and the `error`. See below. |
+| `no local port for backend` | The proxy host had no local port for a connection to this `target`, so the backend was not even tried. See below. |
 | `ban added` | A manual ban. |
 | `ban failed before disconnect`, `automatic bans rejected`, `automatic ban batch failed` | Bans could not be set. Check whether the set is full and whether `nft` works. |
 | `configuration reloaded`, `reload failed` | The result of a reload. A failed `reload` command logs `admin request failed` instead. |
 | `blocklist downloaded`, `blocklist download failed` | A download, with the size of the list or the error and the next attempt. |
 | `blocklists stay as they are` | The new lists are too long together, see [blocklist updates](#blocklist-updates). |
 
-`backend unreachable` appears with the first failed connection and then at most once a minute for each `target`, as long as players keep trying. `unlogged` counts the failures since the previous entry. No entry means that nobody tried, or that the backend accepts connections. The proxy does not check backends by itself, and it cannot tell whether a UDP backend is there.
+`backend unreachable` and `no local port for backend` each appear with the first failed connection and then at most once a minute for each `target`, as long as players keep trying. `unlogged` counts the failures of that kind since the previous entry. No entry means that nobody tried, or that the backend accepts connections. The proxy does not check backends by itself, and it cannot tell whether a UDP backend is there.
 
 To see why single connections closed, set [`RUST_LOG`](CONFIGURATION.md#command-line-and-environment) to `info,mc_proxy=debug` and look for `TCP closed`.
 
@@ -225,6 +226,7 @@ Use `docker compose logs mc-proxy`, or `docker compose run --rm mc-proxy check` 
 | Times out, `TCP denied` in the log | Banned. See the [reason](#reasons-and-bans). `hostname` means that they used the IP address or a name that is not in `routes`. |
 | Times out, nothing in the log | The port is closed in a firewall, DNS points elsewhere or has an `AAAA` record, or a blocklist contains the address. An earlier ban also looks like this. |
 | Disconnects at once or after 2 seconds, `backend unreachable` in the log | The backend is down, or the tunnel is. From the proxy host, try `nc -vz 10.10.0.2 25566`. |
+| The same, but with `no local port for backend` in the log | Usually, too many short connections have used up the local ports of the proxy host for this backend. The backend and the tunnel are not the cause. Set `net.ipv4.tcp_tw_reuse = 1` on the proxy host or lower [`global_conn_per_sec`](CONFIGURATION.md#limits). `ss -tan state time-wait dst 10.10.0.2 \| wc -l` shows how many ports are still held, of 28,232 by default. If there are few, check that the host has an address on its route to the backend. |
 | Disconnects at once, and the backend log shows errors about the connection | `proxy_protocol` does not [match the backend](DEPLOYMENT.md#java). |
 | Players are banned as `legacy` | Something on their network uses a client or status tool for Minecraft 1.6. If an outage of the backend causes it although the proxy [expects the old ping](#reasons-and-bans) then, their address may change between connections. Set `drop_legacy_ping = false`. |
 | Everyone has the same address | Something in front of the proxy hides the real ones. The proxy must see players directly. |

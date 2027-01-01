@@ -120,6 +120,10 @@ tests/https-feed.sh mc-proxy:test     # optional, downloads a list from Cloudfla
 
 `cargo test` uses mock backends and an in-memory firewall. The scripts run in disposable network namespaces and leave the firewall of the host alone. The databases in `tests/fixtures/` hold made-up records.
 
+On pull requests and on `main`, [CI](.github/workflows/ci.yml) runs the Cargo commands, builds the image and runs `nftables.sh`, `feed-failure.sh` and `slow-listing.sh`. The other scripts depend on the speed of the machine or on the Internet, so run them yourself before a release.
+
+To release a version, set it in `Cargo.toml`, `Cargo.lock`, `docker-compose.yml` and the [deployment guide](docs/DEPLOYMENT.md#5-get-mc-proxy), then push a tag such as `v0.1.0`. The [release workflow](.github/workflows/release.yml) repeats the CI checks and publishes the image for AMD64 and ARM64 to `ghcr.io/ike2117/mc-proxy`.
+
 The Dockerfile can build for AMD64 and ARM64. For both at once, use a Buildx builder that supports them:
 
 ```sh

@@ -33,7 +33,7 @@ Later: [Upgrade](#upgrade) · [Remove](#remove) · [Run without Docker](#run-wit
 
 * Linux with nftables. Development and tests used kernel 6.12 on AMD64. The ARM64 image builds, but its binary has never been run.
 * A public IPv4 address. On a cloud host behind NAT, the public address may not be on the interface. That is fine.
-* Docker with the Compose plugin, and Git. Docker must run as root. Rootless Docker is not supported with enforcement (`dry_run = false`), because `NET_ADMIN` in its containers does not cover the network of the host, so the proxy cannot manage nftables there. The image is built on the host, which downloads more than 1 GB of build tools.
+* Docker with the Compose plugin, and Git. Docker must run as root. Rootless Docker is not supported with enforcement (`dry_run = false`), because `NET_ADMIN` in its containers does not cover the network of the host, so the proxy cannot manage nftables there. Building the image yourself is optional and downloads more than 1 GB of build tools.
 * `wireguard-tools`, if the backend is on another machine.
 * No other mc-proxy in the same network namespace. The proxy owns the whole nftables table `inet mc_stealth_proxy`.
 
@@ -174,13 +174,19 @@ Voice works only while the same public address is logged in through the Java por
 Clone this repository on the proxy host:
 
 ```sh
-git clone <REPOSITORY_URL> mc-proxy
+git clone https://github.com/ike2117/mc-proxy.git
 cd mc-proxy
 ```
 
 All commands from here on run in this directory.
 
-The image name in `docker-compose.yml`, `ghcr.io/your-user/mc-proxy:latest`, is a **placeholder**. No image is published there. If you start the service without building first, Compose may try to download that name from a stranger. Give your own build a local name, in a file that Compose reads by itself:
+Then download the image that `docker-compose.yml` names, `ghcr.io/ike2117/mc-proxy:0.1.0`. It is available for AMD64 and ARM64.
+
+```sh
+docker compose pull
+```
+
+**Or build it from source.** Give your own build a local name, in a file that Compose reads by itself:
 
 ```sh
 cat > docker-compose.override.yml <<'YAML'
@@ -192,7 +198,7 @@ YAML
 docker compose build
 ```
 
-Do not use `docker compose pull`. If you push the image to your own registry, put that name here instead and remove `pull_policy`.
+Do not use `docker compose pull` then. If you push the image to your own registry, put that name here instead and remove `pull_policy`.
 
 ## 6. Write the config
 
@@ -317,8 +323,8 @@ docker compose exec mc-proxy mc-proxy unban <ADDRESS>
 
 A restart disconnects Java players and [clears all bans](OPERATIONS.md#reload-and-restart). Bedrock players in game usually continue after a pause of a few seconds.
 
-1. Keep the working image: `docker tag mc-proxy:local mc-proxy:previous`
-2. Get the new version. `config/config.toml` is part of the repository, so commit your changes to it locally first:
+1. Note the version that runs now: `docker compose exec mc-proxy mc-proxy --version`. If you build from source, keep the working image instead: `docker tag mc-proxy:local mc-proxy:previous`
+2. Get the new version of the repository, which also names the new image in `docker-compose.yml`. `config/config.toml` is part of the repository, so commit your changes to it locally first:
 
    ```sh
    git commit -m "Local config" config/config.toml
@@ -329,12 +335,14 @@ A restart disconnects Java players and [clears all bans](OPERATIONS.md#reload-an
 3. Compare your config with the [configuration reference](CONFIGURATION.md). The proxy refuses unknown options. If your config is from a version before the signaling gate, also check these:
    * The Bedrock UDP route needs [`require_signaling`](CONFIGURATION.md#the-signaling-gate).
    * Remove old values of `udp_packets_per_sec`, `udp_burst` and `max_udp_sessions_per_ip`. The earlier defaults of 200, 300 and 4 are too low for NetherNet.
-4. Build it, and [test the config](#8-test-the-config) with the new version while the old one still runs:
+4. Download the new image, and [test the config](#8-test-the-config) with the new version while the old one still runs:
 
    ```sh
-   docker compose build
+   docker compose pull
    docker compose run --rm mc-proxy check
    ```
+
+   If you build from source, use `docker compose build` in place of `docker compose pull`.
 
 5. If the config is valid, start the new version:
 
@@ -345,7 +353,7 @@ A restart disconnects Java players and [clears all bans](OPERATIONS.md#reload-an
 
    The version number changes only with a release, not with every commit.
 
-To go back, set `image: mc-proxy:previous` in `docker-compose.override.yml`, remove `pull_policy` and run `docker compose up -d --no-build`.
+To go back, set `image` in `docker-compose.override.yml` to the earlier version, for example `ghcr.io/ike2117/mc-proxy:0.1.0`, and run `docker compose up -d --no-build`. Create the file as in [step 5](#5-get-mc-proxy) if you have none, but without `pull_policy`. Remove it at the next upgrade. If you build from source, use `mc-proxy:previous` and remove `pull_policy`.
 
 ## Remove
 

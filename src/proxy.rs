@@ -4,10 +4,10 @@ use crate::{
     mc_protocol::{status_end, Frame, STATUS_HEAD},
     ppv2, signaling, App, RuntimeState,
 };
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use std::{
     collections::HashMap,
-    io::ErrorKind,
+    io::{self, ErrorKind},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::Arc,
     time::Duration,
@@ -26,17 +26,32 @@ const MAX_OUTAGES: usize = 256;
 
 #[derive(Debug)]
 pub struct Violation(pub &'static str, pub u64);
+/// Why no connection to a backend was made. Each has its own log message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Outage {
+    Unreachable,
+    /// This host had no local address and port to connect from, so the backend was not tried.
+    NoLocalPort,
+}
+impl From<&io::Error> for Outage {
+    fn from(error: &io::Error) -> Self {
+        match error.kind() {
+            ErrorKind::AddrNotAvailable => Self::NoLocalPort,
+            _ => Self::Unreachable,
+        }
+    }
+}
 /// The backends that could not be reached: when that was last logged, and how many failures
-/// have followed without an entry.
+/// of the same kind have followed without an entry.
 #[derive(Default)]
-pub(crate) struct Outages(parking_lot::Mutex<HashMap<SocketAddrV4, (Instant, u64)>>);
+pub(crate) struct Outages(parking_lot::Mutex<HashMap<(SocketAddrV4, Outage), (Instant, u64)>>);
 impl Outages {
     /// Counts a failure. If it is to be logged, returns how many before it were not.
-    fn note(&self, target: SocketAddrV4) -> Option<u64> {
+    fn note(&self, target: SocketAddrV4, outage: Outage) -> Option<u64> {
         let now = Instant::now();
         let recent = |at: Instant| now.duration_since(at) < OUTAGE_INTERVAL;
         let mut map = self.0.lock();
-        if let Some((at, unlogged)) = map.get_mut(&target) {
+        if let Some((at, unlogged)) = map.get_mut(&(target, outage)) {
             if recent(*at) {
                 *unlogged = unlogged.saturating_add(1);
                 return None;
@@ -50,8 +65,24 @@ impl Outages {
         if map.len() >= MAX_OUTAGES {
             return None;
         }
-        map.insert(target, (now, 0));
+        map.insert((target, outage), (now, 0));
         Some(0)
+    }
+    fn log(&self, target: SocketAddrV4, error: &io::Error) {
+        let outage = Outage::from(error);
+        let Some(unlogged) = self.note(target, outage) else {
+            return;
+        };
+        match outage {
+            Outage::Unreachable => {
+                tracing::error!(%target, %error, unlogged, "backend unreachable");
+            }
+            Outage::NoLocalPort => tracing::error!(
+                %target, %error, unlogged,
+                "no local port for backend: this host has probably used up its ports for this \
+                 target, set net.ipv4.tcp_tw_reuse=1 or lower global_conn_per_sec"
+            ),
+        }
     }
 }
 pub(crate) fn ms(n: usize) -> Duration {
@@ -199,13 +230,11 @@ pub(crate) async fn connect(
 ) -> Result<TcpStream> {
     let wait = ms(l.backend_connect_timeout_ms);
     let result = match timeout(wait, TcpStream::connect(target)).await {
-        Ok(result) => result.map_err(anyhow::Error::from),
-        Err(_) => Err(anyhow!("timed out")),
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(ErrorKind::TimedOut, "timed out")),
     };
     if let Err(error) = &result {
-        if let Some(unlogged) = app.outages.note(target) {
-            tracing::error!(%target, %error, unlogged, "backend unreachable");
-        }
+        app.outages.log(target, error);
     }
     let server = result?;
     tune(client)?;
@@ -302,20 +331,65 @@ mod tests {
     async fn outages_are_logged_once_a_minute_for_each_backend() {
         let outages = Outages::default();
         let target = |n: usize| SocketAddrV4::new(Ipv4Addr::LOCALHOST, n as u16);
-        assert_eq!(outages.note(target(0)), Some(0));
+        assert_eq!(outages.note(target(0), Outage::Unreachable), Some(0));
         for _ in 0..1000 {
-            assert_eq!(outages.note(target(0)), None);
+            assert_eq!(outages.note(target(0), Outage::Unreachable), None);
         }
         // Another backend has its own entry, until there are too many.
         for n in 1..MAX_OUTAGES {
-            assert_eq!(outages.note(target(n)), Some(0));
+            assert_eq!(outages.note(target(n), Outage::Unreachable), Some(0));
         }
-        assert_eq!(outages.note(target(MAX_OUTAGES)), None);
+        assert_eq!(outages.note(target(MAX_OUTAGES), Outage::Unreachable), None);
         assert_eq!(outages.0.lock().len(), MAX_OUTAGES);
         tokio::time::advance(OUTAGE_INTERVAL).await;
-        assert_eq!(outages.note(target(0)), Some(1000));
-        assert_eq!(outages.note(target(MAX_OUTAGES)), Some(0));
+        assert_eq!(outages.note(target(0), Outage::Unreachable), Some(1000));
+        assert_eq!(
+            outages.note(target(MAX_OUTAGES), Outage::Unreachable),
+            Some(0)
+        );
         assert_eq!(outages.0.lock().len(), 2);
+    }
+    #[derive(Clone, Default)]
+    struct Log(Arc<parking_lot::Mutex<Vec<u8>>>);
+    impl io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            io::Write::write(&mut *self.0.lock(), bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_lack_of_local_ports_is_not_logged_as_an_unreachable_backend() -> Result<()> {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let outages = Outages::default();
+        let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 25566);
+        let refused = io::Error::from_raw_os_error(nix::libc::ECONNREFUSED);
+        let no_port = io::Error::from_raw_os_error(nix::libc::EADDRNOTAVAIL);
+        // Neither message holds back the other, and each is limited on its own.
+        for _ in 0..5 {
+            outages.log(target, &refused);
+            outages.log(target, &no_port);
+        }
+        tokio::time::advance(OUTAGE_INTERVAL).await;
+        outages.log(target, &no_port);
+        let log = String::from_utf8(log.0.lock().clone())?;
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 3, "{log}");
+        assert!(lines[0].contains("backend unreachable"));
+        for (line, unlogged) in [(lines[1], 0), (lines[2], 4)] {
+            assert!(!line.contains("unreachable") && line.contains("no local port for backend"));
+            assert!(line.contains("net.ipv4.tcp_tw_reuse=1 or lower global_conn_per_sec"));
+            assert!(line.contains(&target.to_string()));
+            assert!(line.contains(&format!("\"unlogged\":{unlogged}")));
+        }
+        Ok(())
     }
     #[tokio::test]
     async fn socket_options() -> Result<()> {
