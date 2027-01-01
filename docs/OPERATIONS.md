@@ -230,7 +230,7 @@ Use `docker compose logs mc-proxy`, or `docker compose run --rm mc-proxy check` 
 | Disconnects at once, and the backend log shows errors about the connection | `proxy_protocol` does not [match the backend](DEPLOYMENT.md#java). |
 | Players are banned as `legacy` | Something on their network uses a client or status tool for Minecraft 1.6. If an outage of the backend causes it although the proxy [expects the old ping](#reasons-and-bans) then, their address may change between connections. Set `drop_legacy_ping = false`. |
 | Everyone has the same address | Something in front of the proxy hides the real ones. The proxy must see players directly. |
-| The server sees `10.10.0.1` for everyone | The PROXY protocol is off. Vanilla, Forge and NeoForge cannot use it. |
+| The server sees `10.10.0.1` for everyone | The PROXY protocol is off. Vanilla cannot use it. Forge and NeoForge need a mod that accepts PROXY protocol v2, see [Java](DEPLOYMENT.md#java). |
 
 ### A Bedrock player cannot join
 
@@ -298,6 +298,7 @@ Players in game are mostly safe from these, because their traffic is encrypted. 
 
 * **A real Bedrock client.** All Bedrock tests used Geyser 2.13.0 build 1360 with test clients built from the same libraries. How phones and consoles behave, for example when they fall back from HTTPS to HTTP, is unknown.
 * **ARM64.** The image builds for it, but the binary has never been run.
-* **Velocity, Forge, NeoForge and voice chat mods.** Live tests used Paper with Geyser. The rest was tested only with simulated clients and servers.
+* **Velocity and voice chat mods.** Live tests used Paper with Geyser, and these two were tested only with simulated clients and servers.
+* **A real Java client on a modded server.** Real Fabric, Forge and NeoForge servers with a PROXY protocol mod were tested with a scripted offline-mode client, over a Docker network without WireGuard.
 * **RakNet next to NetherNet** (`transport: both`) with real clients.
 * **Kernels other than 6.12.**
