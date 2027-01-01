@@ -108,7 +108,7 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 
      The backend repeats its check of a new address until the player answers, so a lost check or answer needs no help. For an address that proved itself longer ago, lend it every second check that is meant for the silent address. Do the same for one that the backend has not checked since its session opened: Geyser never checks an address again once it has accepted an answer from there, even after the proxy has closed that session. Never lend to an address that still owes an answer to a check of its own. If there are several, take the one that has missed the fewest lent checks, so that forged datagrams cannot keep a dead address in front. An address that the game has just left starts with one missed. Verify signatures without a heap allocation and without holding the lock of the join. Keep all of this per UDP route, because several may share one signaling route, each with its own backend. A route change takes its old sessions out of this at once, so that they never trade with new ones. The two sessions trade client addresses, so a path that still works stays usable. Never open a second session from an address that a moved session still declares to the backend, or a copied check could take the game back there. The player can still return to it: it borrows checks like an address that the backend does not check, starting with the first check that carries the join's `USERNAME`. GeoIP, the allowlist and the blocklists apply to the new address itself. Its session counts against the address that signaled, like every session of the join, so with no place left there the player cannot move. Resumed joins have no known password and do not move.
 3. **UDP Session Hardening & Buffers (Applies to Both Modes):**
-   * **Bounded Global & Per-IP Session Caps:** Cap the global session table to `max_udp_sessions` (default `4096`) and cap concurrent sessions per source IP to `max_udp_sessions_per_ip` (default `4`).
+   * **Bounded Global & Per-IP Session Caps:** Cap the global session table to `max_udp_sessions` (default `4096`) and cap concurrent sessions per source IP to `max_udp_sessions_per_ip` (default `16`).
    * **Connected Backend Sockets:** Call `backend_socket.connect(target)` on every ephemeral backend UDP socket so the kernel discards stray UDP packets from non-backend IPs.
    * **Idle Reaping:** Enforce a strict `udp_session_timeout_secs` (default `30s`) idle timeout, closing the ephemeral socket and freeing the table slot. A session is idle once there is no traffic in either direction. With `validate_stun`, only traffic from the backend counts, because an ICE peer answers every check of a live session.
    * **Large Socket Buffers & Fixed Stack Buffers:** Use `socket2` to request `4 MiB` `SO_RCVBUF` / `SO_SNDBUF` on listening UDP sockets (backed by host `sysctl` `16 MiB` max) and reuse fixed `[u8; 2048]` stack buffers on the hot path (Power of 10 Rule 3).
@@ -119,14 +119,17 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 
 ### External IP/CIDR Blocklist Feeds (L4)
 
-* **Sources:** Support a configurable list of local file paths and/or HTTPS URLs (plain-text lists with one IPv4 or IPv4 CIDR per line; blank lines and `#` comments ignored).
-* **Bounded Ingestion (Power of 10):** Enforce a strict max download/file size (e.g., `10 MiB`) and max entry count (e.g., `250,000` CIDRs) per refresh. Invalid lines are logged and skipped without aborting the feed.
+* **Sources:** Support a configurable list of local file paths and/or HTTPS URLs (plain-text lists with one IPv4 or IPv4 CIDR per line, or Spamhaus DROP JSON with one object per line; blank lines, `#` and `;` comments and the JSON metadata line ignored).
+* **Bounded Ingestion (Power of 10):** Enforce a strict max download/file size (e.g., `10 MiB`) and max entry count (e.g., `250,000` CIDRs) per refresh. Invalid lines are logged and skipped without aborting the feed. Reject a source that has invalid lines and no valid entry (an error page), and a download without any entry. A local file may be empty or hold only comments.
 * **CIDR Deduplication & Aggregation (CRITICAL):** Before syncing to `nftables`, convert all parsed IPv4 addresses/CIDRs into inclusive `(start: u32, end: u32)` ranges, sort by `start`, and run a single linear $O(n)$ pass merging any overlapping or adjacent ranges where `next.start <= current.end.saturating_add(1)`. This prevents `nftables` interval-set overlap errors, shrinks the kernel lookup tree, and reduces batch size—with zero recursion.
-* **Atomic Refresh:** A background task refreshes feeds on `refresh_interval_secs` (default `3600`) and on `SIGHUP` / `mc-proxy reload`, then **atomically replaces** the `external_block_v4` `nftables` interval set with the merged ranges so there is never an unprotected window during updates.
+* **Atomic Refresh:** A background task refreshes feeds on `refresh_interval_secs` (default `86400`) and on `SIGHUP` / `mc-proxy reload`, then **atomically replaces** the `external_block_v4` `nftables` interval set with the merged ranges so there is never an unprotected window during updates.
+* **Failed Sources (`src/feed_cache.rs`):** Keep the last good copy per source. A failed download never stops startup, a reload or the other sources: log an error, use the last copy or none, and retry after 1 minute, doubling up to 4 hours and never later than the refresh interval. A local file that cannot be used is an operator error: it fails startup and reload, and only a scheduled refresh keeps its last copy. A total over the limits fails a refresh or reload, and at startup leaves out the download that does not fit.
+* **One Download a Day:** Spamhaus asks for no more. Keep downloads, and the time and number of failures, in `feeds/` next to the admin socket (the container's only writable mount), written to a temporary file, synced and renamed. A start or reload uses a copy until it is as old as the refresh interval, and a list from `spamhaus.org` for at least a day. Startup continues the backoff of the previous run, and downloads nothing if it cannot store the result. A reload may retry a failed download once a minute. Never log the query or credentials of a URL. Holding the reload lock, a reload interrupts a scheduled download and then takes over, so the two never download at the same time.
+* **Errors:** A startup error names the file at fault: config, database, local list or admin socket.
 
 ### MaxMind GeoLite2 Country & ASN Filtering (L7 -> L4 Ban)
 
-* **Databases:** Optionally load local MaxMind `GeoLite2-Country.mmdb` and `GeoLite2-ASN.mmdb` files via `maxminddb` (kept updated externally via `geoipupdate`, reloaded on `SIGHUP`).
+* **Databases:** While the matching policy is on, load local MaxMind `GeoLite2-Country.mmdb` and `GeoLite2-ASN.mmdb` files via `maxminddb` (kept updated externally via `geoipupdate`, reloaded on `SIGHUP`).
 * **Policy Modes:**
   * `country_mode`: `"disabled"` | `"allowlist"` | `"blocklist"` against ISO 3166-1 alpha-2 codes (e.g., `["US", "CA"]`).
   * `asn_mode`: `"disabled"` | `"allowlist"` | `"blocklist"` against numeric ASNs (e.g., `[14061, 16509]`).
@@ -141,7 +144,7 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 * **Legacy Ping (`0xFE`):** Distinguish legacy pings from valid modern Handshake lengths of 254, 382 and 510 bytes under the same handshake deadline. If a legacy ping is detected and `drop_legacy_ping == true`, silently drop + ban. With the flag disabled, close unsupported legacy pings without banning. Only `FE`, `FE 01` and `FE 01 FA` are legacy pings. Any other `0xFE` prefix goes through normal frame validation and its bans.
 * **VarInt Framing:** Read length-prefixed VarInt (max 5 bytes). If declared length > `max_handshake_bytes` (default `512`) or VarInt is malformed, silently drop + ban.
 * **Valid `next_state`:** Accept `1` (Status), `2` (Login), and `3` (Transfer, MC 1.20.5+). Any other value -> silently drop + ban.
-* **Protocol Version Range Filtering:** Each route (and `default_backend`) supports an optional `allowed_protocol_range = [min, max]` (e.g., `[763, 770]`). If configured and the handshake's `protocol_version` falls outside `[min, max]`, silently drop + ban.
+* **Protocol Version Range Filtering:** Each route (and `default_backend`) supports an optional `allowed_protocol_range = [min, max]`. If configured and the handshake's `protocol_version` falls outside `[min, max]`, silently drop + ban.
 * **Post-Handshake Stall Protection:** After receiving a valid Handshake, wait at most `post_handshake_timeout_ms` (default `2000 ms`) for the next packet (`Status Request` for state `1`, or `Login Start` for states `2`/`3`) **before** opening a backend socket. If the client stalls, silently drop + ban.
 * **Pre-Encryption `Login Start` Validation (`next_state == 2` or `3`):**
   * Read and buffer the `Login Start` packet (`packet_id == 0x00`, max `256` bytes).
@@ -162,7 +165,7 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 | External IP/CIDR Feed Match (`nftables`) | Active when configured | Immediate L4 silent drop (TCP & UDP) |
 | GeoIP Country / ASN Policy Match | Active when configured | TCP: Silent drop + **60m** ban; UDP: Silent drop |
 | Kernel SYN Throttle (Per-IP, `nftables`) | `10 / 3s` (burst `15`) | Silent drop excess SYNs (no ban) |
-| Kernel UDP Throttle (Per-IP, `nftables`) | `200 / s` (burst `300`) | Silent drop excess UDP packets (no ban) |
+| Kernel UDP Throttle (Per-IP, `nftables`) | `1000 / s` (burst `2000`) | Silent drop excess UDP packets (no ban) |
 | Handshake Read Timeout | `2500 ms` | Silent drop + **5m** ban |
 | Post-Handshake Stall Timeout | `2000 ms` | Silent drop + **10m** ban |
 | Backend Connect Timeout | `2000 ms` | Fail fast & close client socket (no ban) |
@@ -177,7 +180,7 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 | Max Concurrent Handshakes (Per-IP) | `4` | Drop excess; **10m** ban if sustained |
 | Global New Connection Cap | `150 / sec` | Drop excess without banning |
 | Rate-Limiter Map Cap | `65,536` | Evict oldest/expired entries (prevents OOM) |
-| UDP Session Caps (Global / Per-IP) | `4096` / `4` | Silently drop new sessions (no ban) |
+| UDP Session Caps (Global / Per-IP) | `4096` / `16` | Silently drop new sessions (no ban) |
 | UDP Session Idle Timeout | `30 s` | Close ephemeral backend UDP socket |
 | Signaling: TLS Handshake | Always | Close with `FIN` (never a ban) |
 | Signaling: Other Request or Protocol | 1st offense | Silent drop + **30m** ban |
@@ -201,7 +204,7 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 ### `SIGHUP` Atomic Config Hot-Reload
 
 * Store live runtime config and GeoIP readers behind `arc_swap::ArcSwap<RuntimeState>`.
-* On `SIGHUP`, parse and validate the entire new `config.toml`, reload `.mmdb` databases, and trigger an external feed refresh **before** swapping live state:
+* On `SIGHUP`, parse and validate the entire new `config.toml`, reload `.mmdb` databases and local feeds, and download the external feeds that are due **before** swapping live state:
   * If valid: atomically swap `routes`, `default_backend`, `allowlist_cidrs`, `strict_hostname`, `drop_legacy_ping`, `dry_run`, `[limits]`, `[geoip]`, and `[external_blocklists]` without dropping existing player connections.
   * If invalid: log the validation error and keep the previous known-good config running without crashing.
 * Changes to `listen_addr`, `signaling_routes` or `udp_routes` bind addresses, or `admin_socket` require a full restart (log a warning if changed during reload).
@@ -302,27 +305,27 @@ metrics_addr = "127.0.0.1:9090" # Optional Prometheus endpoint
 
 [external_blocklists]
 enabled = true
-refresh_interval_secs = 3600
+refresh_interval_secs = 86400 # Spamhaus asks for one download a day
 max_entries = 250000
 sources = [
-  "/etc/mc-proxy/feeds/local_blocklist.txt",
-  "https://example.com/minecraft-scanners-ipv4.txt",
+  "https://www.spamhaus.org/drop/drop_v4.json",
+  # "/etc/mc-proxy/feeds/local_blocklist.txt",
 ]
 
 [geoip]
 country_db_path = "/etc/mc-proxy/geoip/GeoLite2-Country.mmdb"
 asn_db_path = "/etc/mc-proxy/geoip/GeoLite2-ASN.mmdb"
 ban_ttl_secs = 3600
-country_mode = "disabled" # "disabled" | "allowlist" | "blocklist"
+country_mode = "disabled" # "disabled" | "allowlist" (bans everyone else) | "blocklist"
 countries = ["US", "CA"]
-asn_mode = "disabled"     # "disabled" | "allowlist" | "blocklist"
-asns = [14061, 16509]     # Example datacenter ASNs
+asn_mode = "disabled"     # Use "blocklist". "allowlist" would let in ONLY these cloud hosts
+asns = [14061, 16509]     # DigitalOcean and Amazon
 
 [limits]
 syn_per_3s = 10
 syn_burst = 15
-udp_packets_per_sec = 1000 # Default 200. NetherNet needs more
-udp_burst = 2000           # Default 300
+udp_packets_per_sec = 1000
+udp_burst = 2000
 handshake_timeout_ms = 2500
 post_handshake_timeout_ms = 2000
 backend_connect_timeout_ms = 2000
@@ -332,7 +335,7 @@ global_conn_per_sec = 150
 max_concurrent_handshakes_per_ip = 4
 max_ratelimit_entries = 65536
 max_udp_sessions = 4096
-max_udp_sessions_per_ip = 16 # Default 4
+max_udp_sessions_per_ip = 16
 udp_session_timeout_secs = 30
 status_per_10s = 5
 status_burst = 8
@@ -357,23 +360,22 @@ signaling_resume_secs = 30
 #   true:  Paper with proxies.proxy-protocol: true, or Velocity with haproxy-protocol = true
 #   false: vanilla, plain Forge and plain NeoForge, which do not accept the header.
 #          These servers see the proxy's IP for every player.
-# allowed_protocol_range = [min, max] is optional. Clients outside it are banned,
-# so set it only to protocol versions your server accepts.
+# allowed_protocol_range = [MIN, MAX] is optional and can be added to default_backend and to
+# each route. The numbers are Java protocol versions, not game versions. Every client outside
+# the range is BANNED, including players who have just updated the game, and everyone who
+# shares their address. So leave it out unless you need it, and raise MAX with the server.
 
 [default_backend] # Optional; used only if strict_hostname = false
 target = "10.10.0.2:25566"
 proxy_protocol = true
-# allowed_protocol_range = [763, 770] # Example: Java 1.20 to 1.21.5
 
 [routes."mc.example.com"] # Paper or Velocity
 target = "10.10.0.2:25566"
 proxy_protocol = true
-# allowed_protocol_range = [763, 770]
 
 [routes."modded.example.com"] # Plain Forge or NeoForge
 target = "10.10.0.3:25567"
 proxy_protocol = false
-# allowed_protocol_range = [763, 770]
 
 # Bedrock through Geyser over NetherNet: TCP signaling and UDP media. See README.md.
 [[signaling_routes]]
@@ -415,7 +417,8 @@ src/
 ├── stun.rs            # STUN checks and signatures for NetherNet media
 ├── roam.rs            # Follows players whose address changes in game
 ├── udp_proxy.rs       # Bounded UDP forwarder (STUN or RakNet validation, TCP-gated voice chat, PPv2 Geyser)
-├── feeds.rs           # Bounded external IP/CIDR feed fetcher, parser, range aggregator & refresher
+├── feeds.rs           # Bounded external IP/CIDR feed fetcher, parser & range aggregator
+├── feed_cache.rs      # Last good copy of each feed in memory and on disk, retry schedule
 ├── geoip.rs           # MaxMind GeoLite2 Country & ASN lookup + policy evaluator
 ├── mc_protocol.rs     # Bounded VarInt, Handshake, Login Start parser + modded hostname normalizer
 ├── ppv2.rs            # 28-byte IPv4 PROXY protocol v2 encoder (TCP STREAM 0x11 & UDP DGRAM 0x12)

@@ -1,0 +1,104 @@
+#!/bin/sh
+# A blocklist that cannot be downloaded must not stop the proxy or its firewall. Runs without
+# network access, and checks the file permissions that README.md asks for.
+# An optional second argument is a saved Spamhaus DROP list to use as the stored copy.
+set -eu
+image=${1:-mc-proxy:test}
+list=${2:-}
+url=https://www.spamhaus.org/drop/drop_v4.json
+dir=$(mktemp -d)
+volume=$(docker volume create)
+id=
+cleanup(){
+    if [ -n "$id" ]; then
+        docker logs "$id"
+        docker rm -f "$id" >/dev/null
+    fi
+    docker volume rm "$volume" >/dev/null
+    rm -f "$dir/config.toml" "$dir/list" "$dir/list.config" "$dir/GeoLite2-Country.mmdb"
+    rmdir "$dir"
+}
+trap cleanup EXIT
+chmod 755 "$dir"
+cat > "$dir/config.toml" <<TOML
+listen_addr="127.0.0.1:25565"
+[routes."test.local"]
+target="127.0.0.1:25566"
+[external_blocklists]
+enabled=true
+sources=["$url"]
+TOML
+chmod 644 "$dir/config.toml"
+if [ -n "$list" ]; then
+    cp "$list" "$dir/list"
+else
+    printf '{"cidr":"192.0.2.0/24"}\n{"cidr":"198.51.100.0/24"}\n' > "$dir/list"
+fi
+chmod 644 "$dir/list"
+options="--network none --cap-drop ALL --cap-add NET_ADMIN --read-only --security-opt no-new-privileges"
+ready(){
+    for i in $(seq 50); do
+        if docker exec "$id" mc-proxy status 2>/dev/null; then return 0; fi
+        sleep 0.2
+    done
+    return 1
+}
+logged(){ docker logs "$id" 2>&1 | grep -c "$1" || true; }
+# A wrong owner or mode stops the proxy, and the error names the file.
+refused(){
+    want=$1
+    shift
+    if out=$(docker run --rm $options -v "$dir:/etc/mc-proxy:ro" "$@" "$image" 2>&1); then exit 1; fi
+    # The cause follows on a line of its own.
+    echo "$out" | sed -n '/^Error: /,$p' | tr -s '\n ' ' ' | grep "$want"
+}
+refused 'admin socket /run/mc-proxy/mc-proxy.sock Caused by: Permission denied' \
+    --tmpfs /run/mc-proxy:uid=12345,mode=755
+cp "$(dirname "$0")/fixtures/GeoLite2-Country.mmdb" "$dir/"
+chmod 600 "$dir/GeoLite2-Country.mmdb"
+if [ "$(id -u)" != 0 ]; then
+    cp "$dir/config.toml" "$dir/list.config"
+    printf '[geoip]\ncountry_mode="allowlist"\ncountry_db_path="/etc/mc-proxy/GeoLite2-Country.mmdb"\n' \
+        >> "$dir/config.toml"
+    refused 'Country database /etc/mc-proxy/GeoLite2-Country.mmdb Caused by: .*Permission denied' \
+        --tmpfs /run/mc-proxy
+    chmod 600 "$dir/config.toml"
+    refused 'config /etc/mc-proxy/config.toml Caused by: Permission denied' --tmpfs /run/mc-proxy
+    chmod 644 "$dir/config.toml"
+    cat "$dir/list.config" > "$dir/config.toml"
+    rm "$dir/list.config"
+fi
+
+# No stored copy: the firewall works without the list.
+id=$(docker run -d $options -v "$dir:/etc/mc-proxy:ro" -v "$volume:/run/mc-proxy" "$image")
+ready | grep '"external_ranges":0'
+docker exec "$id" nft list chain inet mc_stealth_proxy input | grep '@banned_v4'
+docker exec "$id" mc-proxy ban 192.0.2.1 60
+docker exec "$id" mc-proxy reload
+docker exec "$id" mc-proxy status | grep '"active_bans":1'
+test "$(logged 'blocklist download failed"')" = 1
+# A restart does not ask again at once.
+docker restart "$id" >/dev/null
+ready | grep '"external_ranges":0'
+test "$(logged 'blocklist download failed"')" = 1
+logged 'postponed' | grep -v '^0$'
+
+# With an old copy, the list stays active while the download fails.
+docker stop "$id" >/dev/null
+name=$(printf %s "$url" | sha256sum | cut -d ' ' -f 1)
+docker run --rm --network none -v "$volume:/run/mc-proxy" -v "$dir/list:/list:ro" alpine:3.21 \
+    sh -c "cd /run/mc-proxy/feeds && stat -c '%a %U %n' . * && rm ./*.failed && cp /list $name \
+        && touch -d '2020-01-01 00:00:00' $name"
+docker start "$id" >/dev/null
+ready | grep -E '"external_ranges":[1-9]'
+test "$(logged 'blocklist download failed"')" = 2
+# A current copy is used without a download.
+docker stop "$id" >/dev/null
+docker run --rm --network none -v "$volume:/run/mc-proxy" alpine:3.21 \
+    sh -c "cd /run/mc-proxy/feeds && rm ./*.failed && touch $name"
+docker start "$id" >/dev/null
+ready | grep -E '"external_ranges":[1-9]'
+docker exec "$id" mc-proxy reload
+test "$(logged 'blocklist download failed"')" = 2
+docker stop "$id" >/dev/null
+test "$(docker inspect --format '{{.State.ExitCode}}' "$id")" = 0

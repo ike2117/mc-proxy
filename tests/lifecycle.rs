@@ -316,6 +316,7 @@ async fn startup_feed_can_be_interrupted() -> Result<()> {
         &path,
         format!(
             r#"listen_addr="127.0.0.1:25565"
+admin_socket={:?}
 dry_run=true
 [routes.test]
 target="127.0.0.1:25566"
@@ -323,6 +324,7 @@ target="127.0.0.1:25566"
 enabled=true
 sources=["https://{}"]
 "#,
+            dir.path().join("admin.sock"),
             stalled.local_addr()?
         ),
     )?;
@@ -345,6 +347,57 @@ sources=["https://{}"]
             .success());
         assert!(timeout(WAIT, child.wait()).await??.success());
         drop(connection);
+    }
+    Ok(())
+}
+
+// The real binary starts without a list that it cannot download. A restart does not ask again
+// at once, and the signals still work.
+#[tokio::test]
+async fn unreachable_feed_does_not_stop_startup() -> Result<()> {
+    use tokio::process::Command;
+    let dir = tempfile::tempdir()?;
+    let (path, sock) = (dir.path().join("proxy.toml"), dir.path().join("admin.sock"));
+    let peer = TcpListener::bind("127.0.0.1:0").await?;
+    let listen = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+    fs::write(
+        &path,
+        format!(
+            "listen_addr='{listen}'\nadmin_socket={sock:?}\ndry_run=true\n[routes.test]\n\
+             target='127.0.0.1:25566'\n[external_blocklists]\nenabled=true\nsources=['https://{}/']",
+            peer.local_addr()?
+        ),
+    )?;
+    for (signal, asked) in [("-TERM", true), ("-INT", false)] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mc-proxy"))
+            .arg("--config")
+            .arg(&path)
+            .env("NO_PROXY", "127.0.0.1")
+            .kill_on_drop(true)
+            .spawn()?;
+        if asked {
+            drop(timeout(WAIT, peer.accept()).await??);
+        }
+        timeout(WAIT, async {
+            while !sock.exists() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        if !asked {
+            let again = timeout(Duration::from_millis(200), peer.accept()).await;
+            assert!(again.is_err());
+        }
+        let pid = child
+            .id()
+            .ok_or_else(|| anyhow::anyhow!("proxy exited early"))?;
+        let mut kill = Command::new("kill");
+        assert!(kill
+            .args([signal, &pid.to_string()])
+            .status()
+            .await?
+            .success());
+        assert!(timeout(WAIT, child.wait()).await??.success());
     }
     Ok(())
 }

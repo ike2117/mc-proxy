@@ -1,7 +1,10 @@
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use maxminddb::{geoip2, Reader};
 use serde::Deserialize;
-use std::{net::Ipv4Addr, path::PathBuf};
+use std::{
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+};
 
 #[derive(Deserialize, Default, PartialEq, Clone)]
 #[serde(rename_all = "lowercase")]
@@ -79,38 +82,27 @@ pub struct Databases {
 }
 impl Databases {
     pub fn open(p: &Policy) -> Result<Self> {
-        let country = p
-            .country_db_path
-            .as_ref()
-            .map(Reader::open_readfile)
-            .transpose()?;
-        let asn = p
-            .asn_db_path
-            .as_ref()
-            .map(Reader::open_readfile)
-            .transpose()?;
-        ensure!(
-            p.country_mode == Mode::Disabled || country.is_some(),
-            "missing country database"
-        );
-        ensure!(
-            p.asn_mode == Mode::Disabled || asn.is_some(),
-            "missing ASN database"
-        );
-        if let Some(db) = &country {
-            ensure!(
-                db.metadata.database_type.ends_with("-Country"),
-                "expected a Country database"
-            );
-        }
-        if let Some(db) = &asn {
-            ensure!(
-                db.metadata.database_type.ends_with("-ASN"),
-                "expected an ASN database"
-            );
-        }
-        Ok(Self { country, asn })
+        Ok(Self {
+            country: open(&p.country_mode, p.country_db_path.as_deref(), "Country")?,
+            asn: open(&p.asn_mode, p.asn_db_path.as_deref(), "ASN")?,
+        })
     }
+}
+/// A path may be set ahead of time. Its file is only needed once the filter is on.
+fn open(mode: &Mode, path: Option<&Path>, kind: &str) -> Result<Option<Reader<Vec<u8>>>> {
+    if *mode == Mode::Disabled {
+        return Ok(None);
+    }
+    let path = path.with_context(|| format!("missing path of the {kind} database"))?;
+    let named = || format!("{kind} database {}", path.display());
+    let db = Reader::open_readfile(path).with_context(named)?;
+    let found = &db.metadata.database_type;
+    ensure!(
+        found.ends_with(&format!("-{kind}")),
+        "{}: unexpected type {found}",
+        named()
+    );
+    Ok(Some(db))
 }
 impl Lookup for Databases {
     fn lookup(&self, ip: Ipv4Addr) -> (Option<&str>, Option<u32>) {

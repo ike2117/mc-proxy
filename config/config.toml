@@ -7,22 +7,31 @@ allowlist_cidrs = ["127.0.0.1/32", "192.168.0.0/16", "10.10.0.0/24"]
 metrics_addr = "127.0.0.1:9090" # Optional Prometheus endpoint
 
 [external_blocklists]
+# Set enabled = true to drop the networks on the Spamhaus DROP list, which is free to use:
+# https://www.spamhaus.org/drop/terms/ (c) The Spamhaus Project.
 enabled = false
-refresh_interval_secs = 3600
+# Spamhaus asks for at most one download a day. Downloads are kept in run/feeds/, so a
+# restart or reload does not repeat them. If one fails, the proxy runs with the last copy,
+# or without the list if there is none, and tries again after a minute, then less often.
+refresh_interval_secs = 86400
 max_entries = 250000
 sources = [
-  "/etc/mc-proxy/feeds/local_blocklist.txt",
-  "https://example.com/minecraft-scanners-ipv4.txt",
+  "https://www.spamhaus.org/drop/drop_v4.json",
+  # "/etc/mc-proxy/feeds/local_blocklist.txt", # Your own addresses or CIDRs, one per line. Must exist
 ]
 
 [geoip]
-# country_db_path = "/etc/mc-proxy/geoip/GeoLite2-Country.mmdb"
-# asn_db_path = "/etc/mc-proxy/geoip/GeoLite2-ASN.mmdb"
+# To filter, put the MaxMind database in config/geoip/ and change the mode. A database is
+# only opened while its filter is on.
+country_db_path = "/etc/mc-proxy/geoip/GeoLite2-Country.mmdb"
+asn_db_path = "/etc/mc-proxy/geoip/GeoLite2-ASN.mmdb"
 ban_ttl_secs = 3600
-country_mode = "disabled" # "disabled" | "allowlist" | "blocklist"
+# "allowlist" lets in only the countries below. It BANS everyone else, including addresses
+# without a known country, and server list sites that check your server from elsewhere.
+country_mode = "disabled"
 countries = ["US", "CA"]
-asn_mode = "disabled"     # "disabled" | "allowlist" | "blocklist"
-asns = [14061, 16509]     # Example datacenter ASNs
+asn_mode = "disabled"     # Use "blocklist". "allowlist" would let in ONLY these cloud hosts
+asns = [14061, 16509]     # DigitalOcean and Amazon
 
 [limits]
 syn_per_3s = 10
@@ -72,23 +81,22 @@ signaling_resume_secs = 30
 #   true:  Paper with proxies.proxy-protocol: true, or Velocity with haproxy-protocol = true
 #   false: vanilla, plain Forge and plain NeoForge, which do not accept the header.
 #          These servers see the proxy's IP for every player.
-# allowed_protocol_range = [min, max] is optional. Clients outside it are banned,
-# so set it only to protocol versions your server accepts.
+# allowed_protocol_range = [MIN, MAX] is optional and can be added to default_backend and to
+# each route. The numbers are Java protocol versions, not game versions. Every client outside
+# the range is BANNED, including players who have just updated the game, and everyone who
+# shares their address. So leave it out unless you need it, and raise MAX with the server.
 
 [default_backend] # Optional; used only if strict_hostname = false
 target = "10.10.0.2:25566"
 proxy_protocol = true
-# allowed_protocol_range = [763, 770] # Example: Java 1.20 to 1.21.5
 
 [routes."mc.example.com"] # Paper or Velocity
 target = "10.10.0.2:25566"
 proxy_protocol = true
-# allowed_protocol_range = [763, 770]
 
 [routes."modded.example.com"] # Plain Forge or NeoForge
 target = "10.10.0.3:25567"
 proxy_protocol = false
-# allowed_protocol_range = [763, 770]
 
 # Bedrock through Geyser over NetherNet needs both routes below: TCP for signaling and
 # UDP for the game. Geyser must list this proxy and advertise its public address, or no

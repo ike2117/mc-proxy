@@ -1,5 +1,5 @@
 use crate::App;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -45,6 +45,10 @@ impl Drop for SocketFile {
     }
 }
 pub async fn bind(path: &Path) -> Result<(UnixListener, SocketFile)> {
+    let bound = open(path).await;
+    bound.with_context(|| format!("admin socket {}", path.display()))
+}
+async fn open(path: &Path) -> Result<(UnixListener, SocketFile)> {
     if let Some(parent) = path.parent() {
         fs::DirBuilder::new()
             .recursive(true)
@@ -116,8 +120,9 @@ async fn handle(app: &App, mut s: UnixStream) -> Result<()> {
     let v = match result {
         Ok(data) => json!({"ok":true,"data":data}),
         Err(e) => {
-            tracing::warn!(%e,"admin request failed");
-            json!({"ok":false,"error":e.to_string().chars().take(150).collect::<String>()})
+            let e = format!("{e:#}");
+            tracing::warn!(e, "admin request failed");
+            json!({"ok":false,"error":e.chars().take(150).collect::<String>()})
         }
     };
     timeout(Duration::from_secs(2), write(&mut s, &v)).await??;

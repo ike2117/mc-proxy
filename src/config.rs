@@ -1,5 +1,5 @@
 use crate::{feeds::Feeds, geoip::Policy, mc_protocol::normalize};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use ipnet::Ipv4Net;
 use serde::Deserialize;
 use std::{
@@ -85,7 +85,13 @@ pub struct Signaling {
 }
 impl Config {
     pub fn read(path: &Path) -> Result<Self> {
-        let mut c: Self = toml::from_str(&std::fs::read_to_string(path)?)?;
+        let parsed = std::fs::read_to_string(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|raw| Self::parse(&raw));
+        parsed.with_context(|| format!("config {}", path.display()))
+    }
+    fn parse(raw: &str) -> Result<Self> {
+        let mut c: Self = toml::from_str(raw)?;
         c.limits.validate()?;
         c.geoip.validate()?;
         c.external_blocklists.validate()?;
@@ -130,6 +136,11 @@ impl Config {
             u.signaling = self.signaling_routes.iter().position(named);
             debug_assert!(u.signaling.is_some() == u.require_signaling.is_some());
         }
+    }
+    /// Where downloaded blocklists are kept: next to the admin socket, which is the one
+    /// directory that the proxy can write to.
+    pub(crate) fn feed_dir(&self) -> PathBuf {
+        self.admin_socket.with_file_name("feeds")
     }
     /// Every TCP address that players connect to.
     pub fn tcp_listeners(&self) -> impl Iterator<Item = SocketAddrV4> + '_ {
@@ -226,8 +237,8 @@ impl Default for Limits {
         Self {
             syn_per_3s: 10,
             syn_burst: 15,
-            udp_packets_per_sec: 200,
-            udp_burst: 300,
+            udp_packets_per_sec: 1000,
+            udp_burst: 2000,
             handshake_timeout_ms: 2500,
             post_handshake_timeout_ms: 2000,
             backend_connect_timeout_ms: 2000,
@@ -237,7 +248,7 @@ impl Default for Limits {
             max_concurrent_handshakes_per_ip: 4,
             max_ratelimit_entries: 65536,
             max_udp_sessions: 4096,
-            max_udp_sessions_per_ip: 4,
+            max_udp_sessions_per_ip: 16,
             udp_session_timeout_secs: 30,
             status_per_10s: 5,
             status_burst: 8,

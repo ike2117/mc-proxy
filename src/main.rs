@@ -76,7 +76,7 @@ async fn run(args: Args) -> Result<()> {
                 let shared = app.clone();
                 reloads.spawn(async move {
                     if let Err(e) = shared.reload().await {
-                        tracing::error!(%e, "reload failed");
+                        tracing::error!(e = %format!("{e:#}"), "reload failed");
                     }
                 });
             }

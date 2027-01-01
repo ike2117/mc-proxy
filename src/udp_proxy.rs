@@ -900,7 +900,15 @@ mod tests {
         );
         let file = tempfile::NamedTempFile::new()?;
         std::fs::write(file.path(), config)?;
-        RuntimeState::load(file.path().into(), app.live.clone(), app.dry.clone(), None).await
+        RuntimeState::load(
+            file.path().into(),
+            app.live.clone(),
+            app.dry.clone(),
+            None,
+            &app.feeds,
+            crate::feeds::Purpose::Reload,
+        )
+        .await
     }
     /// Returns whether the game moves to a second address, after a reload in between that the
     /// first session has not noticed yet.

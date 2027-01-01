@@ -682,6 +682,12 @@ fn real_mmdb_decoding_and_validation() -> Result<()> {
     assert_eq!(db.lookup(Ipv4Addr::LOCALHOST), (None, None));
     policy.asn_db_path = policy.country_db_path.clone();
     assert!(Databases::open(&policy).is_err());
+    // The file behind a path is only needed while its policy is on.
+    policy.asn_db_path = Some("tests/fixtures/missing.mmdb".into());
+    assert!(Databases::open(&policy).is_err());
+    policy.asn_mode = Mode::Disabled;
+    let db = Databases::open(&policy)?;
+    assert_eq!(db.lookup("192.0.2.1".parse()?), (Some("US"), None));
     Ok(())
 }
 #[tokio::test]
@@ -693,7 +699,10 @@ async fn feed_byte_cap_and_insecure_url() -> Result<()> {
         sources: vec![file.path().display().to_string()],
         ..Default::default()
     };
-    assert!(f.load().await.is_err());
+    let cache = mc_proxy::feed_cache::Cache::new()?;
+    let dir = tempfile::tempdir()?;
+    let purpose = mc_proxy::feeds::Purpose::Startup;
+    assert!(f.load(&cache, dir.path(), purpose).await.is_err());
     f.sources = vec!["http://example.invalid/list".into()];
     assert!(f.validate().is_err());
     Ok(())
@@ -786,6 +795,43 @@ async fn wildcard_udp_secondary_address() -> Result<()> {
     let (n, from) = timeout(WAIT, c.recv_from(&mut buf)).await??;
     assert_eq!((n, from), (4, other));
     s.close().await
+}
+
+#[tokio::test]
+async fn startup_errors_name_the_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("proxy.toml");
+    let fixture = "tests/fixtures/GeoLite2-Country.mmdb";
+    let base = "listen_addr='127.0.0.1:25565'\n[routes.test]\ntarget='127.0.0.1:25566'\n";
+    let asn = |file: &str| format!("{base}[geoip]\nasn_mode='blocklist'\nasn_db_path='{file}'");
+    let bad = dir.path().join("bad.mmdb").display().to_string();
+    fs::write(&bad, "not a database")?;
+    let missing = "proxy.toml: No such file";
+    for (raw, want) in [
+        (None, missing),
+        (Some("listen_addr=1".into()), "proxy.toml: "),
+        (
+            Some(format!("{base}[limits]\nsyn_burst=0")),
+            "proxy.toml: invalid limit",
+        ),
+        (Some(asn("/none/asn.mmdb")), "ASN database /none/asn.mmdb: "),
+        (Some(asn(&bad)), "bad.mmdb: "),
+        (Some(asn(fixture)), "GeoLite2-Country.mmdb: unexpected type"),
+        (
+            Some(format!(
+                "{base}[external_blocklists]\nenabled=true\nsources=['/none/list']"
+            )),
+            "blocklist /none/list: No such file",
+        ),
+    ] {
+        if let Some(raw) = raw {
+            fs::write(&path, raw)?;
+        }
+        let result = App::start(path.clone(), Arc::new(MemoryBlocklist::default())).await;
+        let e = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(e.contains(want), "{e:?} lacks {want:?}");
+    }
+    Ok(())
 }
 
 #[tokio::test]
