@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::{
     task::JoinSet,
-    time::{timeout, Instant},
+    time::{timeout, timeout_at, Instant},
 };
 
 pub const MAX_ENTRIES: usize = 250_000;
@@ -36,9 +36,9 @@ pub struct Loaded {
     pub ranges: Vec<Ipv4Range>,
     /// When to load again. `None` while the section is off.
     pub due: Option<Instant>,
-    /// The keys of the downloaded sources, and those of their new lists that are in `ranges`.
+    /// The keys of the downloaded sources, and their lists in `ranges`.
     pub(crate) remote: Vec<String>,
-    pub(crate) accepted: Vec<(String, Arc<List>)>,
+    pub(crate) accepted: HashMap<String, Arc<List>>,
     pub(crate) local: HashMap<String, Arc<List>>,
     pub(crate) local_failures: u32,
 }
@@ -61,10 +61,17 @@ impl Default for Feeds {
     }
 }
 /// A source to download.
-struct Remote<'a> {
+pub(crate) struct Remote<'a> {
     url: &'a str,
-    key: String,
+    pub key: String,
     max_age: Duration,
+}
+/// The sources of one load, each once.
+struct Sources<'a> {
+    files: Vec<&'a String>,
+    remote: Vec<Remote<'a>>,
+    keys: Vec<String>,
+    max_entries: usize,
 }
 impl Feeds {
     pub fn validate(&self) -> Result<()> {
@@ -85,7 +92,8 @@ impl Feeds {
     }
     /// Loads every source. A failed download never fails the whole: the last good copy of that
     /// source stays in use, if there is one. A local file that cannot be used is an error,
-    /// except in a scheduled refresh. `file` keeps downloads across restarts.
+    /// except in a scheduled refresh. If the newest lists do not fit together, a reload fails,
+    /// and otherwise all sources stay as they are. `file` keeps downloads across restarts.
     pub async fn load(&self, cache: &Cache, file: &Path, purpose: Purpose) -> Result<Loaded> {
         // Config::read validated the sources, and the client refuses plain HTTP by itself.
         if !self.enabled {
@@ -100,41 +108,42 @@ impl Feeds {
             .await
             .context("another blocklist update is still running")?;
         let interval = Duration::from_secs(self.refresh_interval_secs);
-        let (remote, local) = self.split(interval);
-        let (local, local_failures) = self.read_local(cache, &local, purpose).await?;
-        let keys: Vec<_> = remote.iter().map(|r| r.key.clone()).collect();
-        update(cache, file, &remote, &keys, purpose).await;
-        let entries: Vec<_> = {
+        let sources = self.split(interval);
+        let (mut entries, unread) = sources.read_files(cache, purpose).await?;
+        sources.update(cache, file, purpose).await;
+        let failures = {
             let state = cache.state.lock();
-            keys.iter().map(|key| state.entry(key)).collect()
+            entries.extend(sources.keys.iter().map(|key| state.entry(key)));
+            state.local_failures
         };
-        let chosen = self.choose(Size::of(local.values()), &entries);
-        report(&remote, &entries, &chosen, purpose)?;
-        let staged = |(key, list): (&String, &Option<&Arc<List>>)| {
-            list.map(|list| (key.clone(), list.clone()))
-        };
-        let accepted = keys.iter().zip(&chosen).filter_map(staged).collect();
-        let lists = local.values().chain(chosen.iter().copied().flatten());
-        let nets: Vec<_> = lists.flat_map(|list| list.nets.iter().copied()).collect();
-        let mut wait = interval;
-        if local_failures > 0 {
+        let (lists, complete) = sources.choose(&entries, purpose)?;
+        let (mut wait, mut local_failures) = (interval, 0);
+        if unread || !(complete || sources.files.is_empty()) {
+            local_failures = failures.saturating_add(1);
             wait = wait.min(backoff(local_failures));
         }
-        for (source, entry) in remote.iter().zip(&entries) {
+        let (local, downloads) = lists
+            .split_at_checked(sources.files.len())
+            .context("no lists")?;
+        for (source, entry) in sources.remote.iter().zip(entries.iter().skip(local.len())) {
             wait = wait.min(entry.wait(source.max_age));
         }
+        let nets = lists.iter().flatten().flat_map(|list| &list.nets);
+        let nets: Vec<_> = nets.copied().collect();
+        let local = sources.files.iter().map(|f| f.to_string()).zip(local);
+        let accepted = sources.keys.iter().cloned().zip(downloads);
+        let present = |(source, list): (_, &Option<_>)| Some((source, list.clone()?));
         Ok(Loaded {
             ranges: merge(&nets),
             due: Some(Instant::now() + wait),
-            remote: keys,
-            accepted,
-            local,
+            local: local.filter_map(present).collect(),
+            accepted: accepted.filter_map(present).collect(),
+            remote: sources.keys,
             local_failures,
         })
     }
-    /// The downloads and the local files, each once.
-    fn split(&self, interval: Duration) -> (Vec<Remote<'_>>, Vec<&String>) {
-        let (mut remote, mut local) = (vec![], vec![]);
+    fn split(&self, interval: Duration) -> Sources<'_> {
+        let (mut remote, mut files) = (vec![], vec![]);
         for (i, source) in self.sources.iter().enumerate() {
             if self.sources[..i].contains(source) {
                 continue;
@@ -146,110 +155,132 @@ impl Feeds {
                     max_age: feed_cache::max_age(source, interval),
                 });
             } else {
-                local.push(source);
+                files.push(source);
             }
         }
-        (remote, local)
-    }
-    /// The content of the local files, and how often in a row they could not all be read.
-    async fn read_local(
-        &self,
-        cache: &Cache,
-        sources: &[&String],
-        purpose: Purpose,
-    ) -> Result<(HashMap<String, Arc<List>>, u32)> {
-        let (mut lists, mut failed) = (HashMap::new(), false);
-        let deadline = Instant::now() + IO_TIMEOUT;
-        for source in sources {
-            let left = Size::of(lists.values()).bytes_left();
-            let path = PathBuf::from(source);
-            let work = tokio::task::spawn_blocking(move || read_file(&path, left));
-            let result = tokio::time::timeout_at(deadline, work).await;
-            let result = result.context("timed out").and_then(|r| r?);
-            let list = match result.with_context(|| format!("blocklist {source}")) {
-                Ok(list) => Some(Arc::new(list)),
-                Err(e) => {
-                    ensure!(purpose == Purpose::Refresh, e);
-                    failed = true;
-                    let kept = cache.state.lock().local.get(*source).cloned();
-                    tracing::error!(error = %format!("{e:#}"),
-                        kept = kept.as_ref().map_or(0, |l| l.nets.len()), "blocklist update failed");
-                    kept
-                }
-            };
-            lists.extend(list.map(|list| ((*source).clone(), list)));
-            ensure!(
-                Size::of(lists.values()).fits(self.max_entries),
-                "blocklist {source}: feed limit exceeded"
-            );
+        Sources {
+            files,
+            keys: remote.iter().map(|r| r.key.clone()).collect(),
+            remote,
+            max_entries: self.max_entries,
         }
-        let failures = cache.state.lock().local_failures;
-        Ok((
-            lists,
-            if failed {
-                failures.saturating_add(1)
-            } else {
-                0
-            },
-        ))
-    }
-    /// The newest copy of each source if they fit together. Otherwise the copies in use come
-    /// first, so that a longer new list cannot push out another source.
-    fn choose<'a>(&self, local: Size, entries: &'a [Entry]) -> Vec<Option<&'a Arc<List>>> {
-        let fits = |lists: &[Option<&Arc<List>>]| {
-            (local + Size::of(lists.iter().copied().flatten())).fits(self.max_entries)
-        };
-        let mut chosen: Vec<_> = entries.iter().map(Entry::newest).collect();
-        if fits(&chosen) {
-            return chosen;
-        }
-        chosen.fill(None);
-        let current = entries.iter().map(|e| e.current.as_ref()).enumerate();
-        let staged = entries.iter().map(|e| e.staged.as_ref()).enumerate();
-        for (i, list) in current.chain(staged) {
-            if list.is_some() {
-                let before = std::mem::replace(&mut chosen[i], list);
-                if !fits(&chosen) {
-                    chosen[i] = before;
-                }
-            }
-        }
-        debug_assert!(fits(&chosen) || chosen.iter().all(Option::is_none));
-        chosen
     }
 }
-/// Reports the new lists that do not fit. It is an error if a source is left without any list,
-/// unless the proxy is only starting or has not used that source so far.
-fn report(
-    remote: &[Remote],
-    entries: &[Entry],
-    chosen: &[Option<&Arc<List>>],
-    purpose: Purpose,
-) -> Result<()> {
-    debug_assert!(remote.len() == entries.len() && remote.len() == chosen.len());
-    for ((source, entry), list) in remote.iter().zip(entries).zip(chosen) {
-        let newest = entry.newest();
-        if newest.map(Arc::as_ptr) == list.map(Arc::as_ptr) {
-            continue;
+impl Sources<'_> {
+    /// The content of the local files, and whether one could not be read. A refresh treats a
+    /// changed file like a new download. Otherwise the files have to be used as they are.
+    async fn read_files(&self, cache: &Cache, purpose: Purpose) -> Result<(Vec<Entry>, bool)> {
+        let (mut entries, mut unread, mut room) = (vec![], false, self.max_entries);
+        let deadline = Instant::now() + IO_TIMEOUT;
+        for file in &self.files {
+            let path = PathBuf::from(file);
+            let work = tokio::task::spawn_blocking(move || read_file(&path, room));
+            let result = timeout_at(deadline, work).await;
+            let result = result.context("timed out").and_then(|r| r?);
+            let result = result.with_context(|| format!("blocklist {file}"));
+            let mut entry = Entry::default();
+            if purpose == Purpose::Refresh {
+                entry.current = cache.state.lock().local.get(*file).cloned();
+                match result {
+                    Ok(list) => entry.staged = Some(Arc::new(list)),
+                    Err(e) => {
+                        unread = true;
+                        tracing::error!(error = %format!("{e:#}"),
+                            kept = entry.current.as_ref().map_or(0, |l| l.nets.len()),
+                            "blocklist update failed");
+                    }
+                }
+            } else {
+                entry.current = Some(Arc::new(result?));
+            }
+            let held = entry.newest().map_or(0, |l| l.nets.len());
+            room = room.saturating_sub(held);
+            entries.push(entry);
+            let size = Size::of(entries.iter().filter_map(Entry::newest));
+            ensure!(
+                purpose == Purpose::Refresh || size.fits(self.max_entries),
+                "blocklist {file}: feed limit exceeded"
+            );
         }
-        let source = name(source.url);
-        let optional = match purpose {
-            Purpose::Startup => true,
-            Purpose::Reload => false,
-            Purpose::Refresh => entry.current.is_none(),
-        };
-        ensure!(
-            list.is_some() || optional,
-            "blocklist {source}: feed limit exceeded"
-        );
-        tracing::error!(
-            source,
-            entries = newest.map_or(0, |l| l.nets.len()),
-            kept = list.map_or(0, |l| l.nets.len()),
-            "feed limit exceeded, the new blocklist is not used"
-        );
+        Ok((entries, unread))
     }
-    Ok(())
+    /// Downloads what is due. Errors are logged.
+    async fn update(&self, cache: &Cache, file: &Path, purpose: Purpose) {
+        if self.remote.is_empty() {
+            return;
+        }
+        let restored = cache.restore(file, purpose).await;
+        let due = due(cache, &self.remote, purpose);
+        if !due.is_empty() {
+            let ready = match restored {
+                Ok(()) => cache.save(file, &due).await,
+                failed => failed,
+            };
+            if let Err(e) = &ready {
+                // The proxy may be about to fail and restart over and over, and would download
+                // the list each time. One that does stay up downloads at the first retry.
+                if purpose == Purpose::Startup {
+                    for source in due {
+                        record(cache, source, Err(anyhow!("not downloading: {e:#}")));
+                    }
+                    return;
+                }
+                tracing::warn!(error = %format!("{e:#}"), "cannot store blocklists");
+            }
+            download_all(cache, file, &self.keys, &due, ready.is_ok()).await;
+        }
+        cache.store(file).await;
+    }
+    /// The newest list of each source, or if they do not fit together, every copy in use. The
+    /// flag tells which. Nothing in between, so that no source can push out another one.
+    fn choose(
+        &self,
+        entries: &[Entry],
+        purpose: Purpose,
+    ) -> Result<(Vec<Option<Arc<List>>>, bool)> {
+        let fits = |lists: &[Option<_>]| Size::of(lists.iter().flatten()).fits(self.max_entries);
+        let newest: Vec<_> = entries.iter().map(|e| e.newest().cloned()).collect();
+        if fits(&newest) {
+            return Ok((newest, true));
+        }
+        let error = self.describe(&newest);
+        let current: Vec<_> = entries.iter().map(|e| e.current.clone()).collect();
+        ensure!(purpose != Purpose::Reload && fits(&current), "{error}");
+        let kept = Size::of(current.iter().flatten()).entries;
+        tracing::error!(error, kept, "blocklists stay as they are");
+        Ok((current, false))
+    }
+    /// What does not fit, with the longest list first.
+    fn describe(&self, newest: &[Option<Arc<List>>]) -> String {
+        let size = Size::of(newest.iter().flatten());
+        let (max, max_bytes) = (self.max_entries, MAX_BYTES);
+        let problem = if size.entries <= max && size.bytes <= max_bytes {
+            "a blocklist was too long to keep and waits for its next download"
+        } else {
+            "blocklists do not fit together"
+        };
+        let urls = self.remote.iter().map(|r| r.url);
+        let sources = self.files.iter().map(|f| f.as_str()).chain(urls);
+        let mut lists: Vec<_> = sources
+            .zip(newest)
+            .filter_map(|(source, list)| Some((name(source), list.as_ref()?)))
+            .collect();
+        lists.sort_by_key(|(_, list)| std::cmp::Reverse(list.entries()));
+        let lists = lists.iter().map(|(source, list)| {
+            let kept = if list.omitted > 0 { ", not kept" } else { "" };
+            format!(
+                "{source} ({} entries, {} bytes{kept})",
+                list.entries(),
+                list.bytes
+            )
+        });
+        format!(
+            "{problem}, {} of {max} entries, {} of {max_bytes} bytes: {}",
+            size.entries,
+            size.bytes,
+            lists.collect::<Vec<_>>().join(", ")
+        )
+    }
 }
 fn is_remote(source: &str) -> bool {
     // Url::parse also takes one or no slash after the colon.
@@ -280,49 +311,8 @@ fn name(source: &str) -> String {
         Err(_) => "invalid URL".into(),
     }
 }
-fn read_file(path: &Path, max: usize) -> Result<List> {
-    let raw = feed_cache::read(path, max)?;
-    let nets = parse(&raw, false)?;
-    let bytes = raw.len();
-    Ok(List { nets, bytes })
-}
-/// Downloads the sources that are due, and stages the results. Errors are logged.
-async fn update(
-    cache: &Cache,
-    file: &Path,
-    remote: &[Remote<'_>],
-    keys: &[String],
-    purpose: Purpose,
-) {
-    if remote.is_empty() {
-        return;
-    }
-    let restored = cache.restore(file, purpose).await;
-    let due = due(cache, remote, purpose);
-    if !due.is_empty() {
-        let attempts: Vec<_> = due.iter().map(|r| r.key.as_str()).collect();
-        let ready = match restored {
-            Ok(()) => cache.save_attempts(file, &attempts).await,
-            failed => failed,
-        };
-        if let Err(e) = ready {
-            // The proxy may be about to fail and restart over and over, and would download the
-            // list each time. One that does stay up downloads at the first retry.
-            if purpose == Purpose::Startup {
-                for source in due {
-                    record(cache, source, keys, Err(anyhow!("not downloading: {e:#}")));
-                }
-                return;
-            }
-            tracing::warn!(error = %format!("{e:#}"), "cannot store blocklists");
-        }
-        download_all(cache, &due, keys).await;
-    }
-    cache.state.lock().trim(keys);
-    if let Err(e) = cache.save(file).await {
-        tracing::warn!(error = %format!("{e:#}"),
-            "cannot store blocklists; a restart will download them again");
-    }
+fn read_file(path: &Path, room: usize) -> Result<List> {
+    parse(&feed_cache::read(path, MAX_BYTES)?, false, room)
 }
 fn due<'a>(cache: &Cache, remote: &'a [Remote<'a>], purpose: Purpose) -> Vec<&'a Remote<'a>> {
     let state = cache.state.lock();
@@ -332,7 +322,7 @@ fn due<'a>(cache: &Cache, remote: &'a [Remote<'a>], purpose: Purpose) -> Vec<&'a
         if !due && entry.has_failed() && purpose != Purpose::Refresh {
             tracing::warn!(
                 source = name(source.url),
-                entries = entry.newest().map_or(0, |l| l.nets.len()),
+                entries = entry.newest().map_or(0, |l| l.entries()),
                 retry_secs = entry.wait(source.max_age).as_secs(),
                 "blocklist download failed recently and is postponed"
             );
@@ -342,48 +332,63 @@ fn due<'a>(cache: &Cache, remote: &'a [Remote<'a>], purpose: Purpose) -> Vec<&'a
     remote.iter().filter(is_due).collect()
 }
 /// Downloads all sources at the same time, so that a stalled one does not hold up the others.
-async fn download_all(cache: &Cache, due: &[&Remote<'_>], keys: &[String]) {
+/// With `store`, each list is on disk as soon as it is complete, so that a stop during the other
+/// downloads does not lose it. `keys` are those of all sources.
+async fn download_all(
+    cache: &Cache,
+    file: &Path,
+    keys: &[String],
+    due: &[&Remote<'_>],
+    mut store: bool,
+) {
     debug_assert!((1..=MAX_SOURCES).contains(&due.len()));
     let room = Arc::new(Room {
         share: MAX_BYTES / due.len().max(1),
         common: parking_lot::Mutex::new(MAX_BYTES),
     });
     let mut jobs = JoinSet::new();
+    let deadline = Instant::now() + cache.timeout;
     for (i, source) in due.iter().enumerate() {
         let (client, url, room) = (cache.client.clone(), source.url.to_owned(), room.clone());
-        let limit = cache.timeout;
         jobs.spawn(async move {
-            let result = timeout(limit, download(&client, &url, &room)).await;
+            let result = timeout_at(deadline, download(&client, &url, &room)).await;
             (i, result.context("timed out").and_then(|r| r))
         });
     }
     let mut open = due.to_vec();
     // Dropping the set ends the downloads. Until then, each result is kept at once.
     while let Some(done) = jobs.join_next().await {
-        match done {
-            Ok((i, result)) => {
-                open.retain(|source| source.key != due[i].key);
-                record(cache, due[i], keys, result);
+        let (i, raw) = match done {
+            Ok(done) => done,
+            Err(e) => {
+                tracing::error!(%e, "blocklist download task failed");
+                continue;
             }
-            Err(e) => tracing::error!(%e, "blocklist download task failed"),
+        };
+        open.retain(|source| source.key != due[i].key);
+        store &= !open.is_empty();
+        // One after another, so that `trim` has counted all lists but one.
+        let result = raw.and_then(|raw| parse(&raw, true, MAX_ENTRIES));
+        let good = result.is_ok();
+        record(cache, due[i], result);
+        cache.state.lock().trim(keys);
+        if store && good {
+            // This takes no time of its own. If it fails, the one after the downloads reports it.
+            let stored = timeout_at(deadline, cache.save(file, &open)).await;
+            store = matches!(stored, Ok(Ok(())));
         }
     }
     // Every attempt leaves a result, or the next one would follow at once.
     for source in open {
-        record(
-            cache,
-            source,
-            keys,
-            Err(anyhow!("the download task failed")),
-        );
+        record(cache, source, Err(anyhow!("the download task failed")));
     }
 }
-fn record(cache: &Cache, source: &Remote, keys: &[String], result: Result<List>) {
+fn record(cache: &Cache, source: &Remote, result: Result<List>) {
     let mut state = cache.state.lock();
-    let result = state.record(&source.key, result, keys);
+    let result = state.record(&source.key, result);
     let entry = state.entry(&source.key);
     drop(state);
-    let (source_name, entries) = (name(source.url), entry.newest().map_or(0, |l| l.nets.len()));
+    let (source_name, entries) = (name(source.url), entry.newest().map_or(0, |l| l.entries()));
     let retry_secs = entry.wait(source.max_age).as_secs();
     match result {
         Ok(()) => tracing::info!(source = source_name, entries, "blocklist downloaded"),
@@ -409,18 +414,16 @@ impl Room {
         Ok(())
     }
 }
-async fn download(client: &reqwest::Client, url: &str, room: &Room) -> Result<List> {
+async fn download(client: &reqwest::Client, url: &str, room: &Room) -> Result<Vec<u8>> {
     let raw = match client.get(url).send().await {
         Ok(response) => body(response, room).await,
         Err(e) => Err(e.into()),
     };
     // The URL in these errors may hold credentials.
-    let raw = raw.map_err(|e| match e.downcast::<reqwest::Error>() {
+    raw.map_err(|e| match e.downcast::<reqwest::Error>() {
         Ok(e) => e.without_url().into(),
         Err(e) => e,
-    })?;
-    let (nets, bytes) = (parse(&raw, true)?, raw.len());
-    Ok(List { nets, bytes })
+    })
 }
 /// A complete response. Anything else could silently shorten a list.
 async fn body(response: reqwest::Response, room: &Room) -> Result<Vec<u8>> {
@@ -449,28 +452,34 @@ async fn body(response: reqwest::Response, room: &Room) -> Result<Vec<u8>> {
 }
 /// The networks in a list. A list with text but no network is probably an error page. A local
 /// file may be empty or hold only comments, but a download may not. A downloaded JSON list must
-/// have all the records that its last line announces.
-pub(crate) fn parse(raw: &[u8], remote: bool) -> Result<Vec<Ipv4Net>> {
+/// have all the records that its last line announces. With more than `max` networks, only the
+/// size is returned.
+pub(crate) fn parse(raw: &[u8], remote: bool, max: usize) -> Result<List> {
     ensure!(raw.len() <= MAX_BYTES, "feed too large");
-    let (mut nets, mut invalid, mut json, mut announced) = (vec![], 0, 0, None);
+    let (mut nets, mut omitted) = (vec![], 0);
+    let (mut invalid, mut json, mut announced) = (0, 0, None);
     for line in std::str::from_utf8(raw)?.lines().map(str::trim) {
         json += u64::from(line.starts_with('{'));
         match entry(line) {
-            Line::Network(net) => {
-                ensure!(nets.len() < MAX_ENTRIES, "feed entry limit exceeded");
-                nets.push(net);
-            }
+            Line::Network(net) if nets.len() < max => nets.push(net),
+            Line::Network(_) => omitted += 1,
             Line::End(records) => announced = Some(records),
             Line::Invalid => invalid += 1,
             Line::Blank => {}
         }
     }
+    let bytes = raw.len();
+    let list = List {
+        nets,
+        omitted,
+        bytes,
+    };
     ensure!(
-        !nets.is_empty() || invalid == 0,
+        list.entries() > 0 || invalid == 0,
         "no valid entry in {invalid} lines"
     );
     if remote {
-        ensure!(!nets.is_empty(), "the list is empty");
+        ensure!(list.entries() > 0, "the list is empty");
         ensure!(
             json == 0 || announced == Some(Some(json - 1)),
             "the list is incomplete"
@@ -479,7 +488,11 @@ pub(crate) fn parse(raw: &[u8], remote: bool) -> Result<Vec<Ipv4Net>> {
     if invalid > 0 {
         tracing::warn!(invalid, "skipped invalid feed lines")
     }
-    Ok(nets)
+    Ok(if omitted > 0 {
+        list.without_nets()
+    } else {
+        list
+    })
 }
 #[derive(Debug, PartialEq)]
 enum Line {
@@ -607,6 +620,7 @@ mod tests {
         let ranges = loaded.ranges.clone();
         let wait = loaded.due.context("nothing scheduled")? - Instant::now();
         cache.publish(loaded);
+        cache.store(file).await;
         Ok((ranges, wait))
     }
 
@@ -667,7 +681,8 @@ mod tests {
                 share: MAX_BYTES,
                 common: parking_lot::Mutex::new(0),
             };
-            let result = download(&client()?, &url, &room).await;
+            let raw = download(&client()?, &url, &room).await;
+            let result = raw.and_then(|raw| parse(&raw, true, 1));
             assert_eq!(result.is_ok(), *good, "{answer:?}");
             let error = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
             assert!(!error.contains("secret"), "{error}");
@@ -713,11 +728,14 @@ mod tests {
             (b"2001:db8::/32\n", false),
             (b"\xff\xfe", false),
         ] {
-            assert_eq!(parse(raw, false).is_ok(), local_ok, "{raw:?}");
-            assert!(parse(raw, true).is_err(), "{raw:?}");
+            assert_eq!(parse(raw, false, 1).is_ok(), local_ok, "{raw:?}");
+            assert!(parse(raw, true, 1).is_err(), "{raw:?}");
         }
         // One valid entry is enough, for a download too.
-        assert!(parse(b"junk\n192.0.2.1\n", true).is_ok_and(|n| n.len() == 1));
+        let held = |raw, max| parse(raw, true, max).map(|l| (l.nets.len(), l.omitted));
+        assert!(held(b"junk\n192.0.2.1\n", 1).is_ok_and(|held| held == (1, 0)));
+        // Of a list that is too long, only the size is left.
+        assert!(held(b"192.0.2.1\n192.0.2.3\n", 1).is_ok_and(|held| held == (0, 2)));
     }
 
     #[test]
@@ -993,10 +1011,9 @@ mod tests {
         let cache = plain_cache()?;
         let (first, _) = load(&feeds, &cache, &file, Purpose::Startup).await?;
         assert_eq!(first, nets(&["192.0.2.0/24", "198.51.100.0/24"])?);
-        // The first source now has too many. The update of the second one is used.
-        let want = nets(&["192.0.2.0/24", "203.0.113.0/24"])?;
+        // The first source now has too many, so the update of the second one waits too.
         let (next, _) = load(&feeds, &cache, &file, Purpose::Refresh).await?;
-        assert_eq!(next, want);
+        assert_eq!(next, first);
         server.await??;
         second.await??;
         // It stays that way, also after a restart.
@@ -1006,14 +1023,260 @@ mod tests {
             (&plain_cache()?, Purpose::Startup),
         ] {
             let (next, _) = load(&feeds, cache, &file, purpose).await?;
-            assert_eq!(next, want);
+            assert_eq!(next, first);
         }
+        let error = load(&feeds, &cache, &file, Purpose::Reload).await.err();
+        let error = error.map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("4 of 3 entries") && error.contains("/list (3 entries"));
+        assert!(!error.contains("secret"), "{error}");
         feeds.max_entries = 4;
         let (next, _) = load(&feeds, &cache, &file, Purpose::Reload).await?;
         assert_eq!(next.len(), 4);
-        // If not even the lists in use fit any more, the previous set stays as a whole.
+        // A limit below the lists in use is an error of the operator, even at startup.
         feeds.max_entries = 1;
-        assert!(load(&feeds, &cache, &file, Purpose::Refresh).await.is_err());
+        let cache = plain_cache()?;
+        assert!(load(&feeds, &cache, &file, Purpose::Startup).await.is_err());
+        Ok(())
+    }
+
+    /// A server that answers each connection with the next body.
+    async fn source(bodies: &[&str]) -> Result<(tokio::task::JoinHandle<Result<()>>, String)> {
+        let answers = bodies.iter().map(|body| complete("200 OK", body)).collect();
+        let (server, mut feeds) = http_feeds(1, answers).await?;
+        Ok((server, feeds.sources.remove(0)))
+    }
+    const SMALL: [&str; 2] = ["192.0.2.0/24\n", "198.51.100.0/24\n"];
+    const LARGE: &str = "10.0.0.0/24\n10.0.2.0/24\n10.0.4.0/24\n";
+
+    #[tokio::test]
+    async fn the_copy_in_use_survives_a_longer_list_after_a_restart() -> Result<()> {
+        // The stored file can be read at the restart, or only once the proxy runs.
+        for readable in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let (file, aside) = (dir.path().join("feeds"), dir.path().join("aside"));
+            let (first, a) = source(&[SMALL[0], LARGE]).await?;
+            let (second, b) = source(&[SMALL[1]]).await?;
+            let feeds = Feeds {
+                sources: vec![a, b],
+                refresh_interval_secs: 1,
+                max_entries: 3,
+                ..Default::default()
+            };
+            let want = nets(&SMALL.map(str::trim))?;
+            let (start, _) = load(&feeds, &plain_cache()?, &file, Purpose::Startup).await?;
+            assert_eq!(start, want);
+            second.await??;
+            let cache = plain_cache()?;
+            let mut purpose = Purpose::Startup;
+            if !readable {
+                std::fs::rename(&file, &aside)?;
+                std::fs::create_dir(&file)?;
+                let (none, _) = load(&feeds, &cache, &file, purpose).await?;
+                assert!(none.is_empty());
+                std::fs::remove_dir(&file)?;
+                std::fs::rename(&aside, &file)?;
+                purpose = Purpose::Refresh;
+            }
+            // Only the first source answers, with a list that is too long now.
+            let (next, _) = load(&feeds, &cache, &file, purpose).await?;
+            assert_eq!(next, want, "{readable}");
+            first.await??;
+            // And once more, from what that run stored.
+            let (last, _) = load(&feeds, &plain_cache()?, &file, Purpose::Startup).await?;
+            assert_eq!(last, want, "{readable}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_local_list_that_outgrows_the_limit_stops_no_download() -> Result<()> {
+        // Too long by itself, and only together with the download.
+        for max_entries in [2, 3] {
+            let dir = tempfile::tempdir()?;
+            let (file, local) = (dir.path().join("feeds"), dir.path().join("local"));
+            std::fs::write(&local, "203.0.113.1\n")?;
+            let (server, url) = source(&SMALL).await?;
+            let mut feeds = Feeds {
+                sources: vec![local.display().to_string(), url],
+                refresh_interval_secs: 1,
+                max_entries,
+                ..Default::default()
+            };
+            let cache = plain_cache()?;
+            load(&feeds, &cache, &file, Purpose::Startup).await?;
+            std::fs::write(&local, LARGE)?;
+            let want = nets(&["192.0.2.0/24", "203.0.113.1/32"])?;
+            let (next, _) = load(&feeds, &cache, &file, Purpose::Refresh).await?;
+            assert_eq!(next, want);
+            server.await??;
+            // It counts as a failure of the file, and is an error if somebody asks for it.
+            assert_eq!(cache.state.lock().local_failures, 1);
+            assert!(load(&feeds, &cache, &file, Purpose::Reload).await.is_err());
+            feeds.max_entries = 4;
+            let (all, _) = load(&feeds, &cache, &file, Purpose::Refresh).await?;
+            assert_eq!(all.len(), 4);
+            assert_eq!(cache.state.lock().local_failures, 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_one_download_keeps_the_others() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("feeds");
+        let (server, done) = source(&[SMALL[0]]).await?;
+        let stalled = TcpListener::bind("127.0.0.1:0").await?;
+        let feeds = Feeds {
+            sources: vec![url(&stalled)?, done.clone()],
+            ..Default::default()
+        };
+        let cache = plain_cache()?;
+        let stored = async {
+            let _held = stalled.accept().await?;
+            server.await??;
+            for _ in 0..500 {
+                let other = Cache::new()?;
+                other.restore(&file, Purpose::Startup).await?;
+                let entry = other.state.lock().entry(&feed_cache::key(&done));
+                if entry.newest().is_some() {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            bail!("not stored")
+        };
+        tokio::select! {
+            _ = feeds.fetch(&cache, &file, Purpose::Startup) => bail!("still downloading"),
+            result = stored => result?,
+        }
+        // Nobody answers any more. The other source waits like after a failure.
+        let cache = plain_cache()?;
+        let (next, wait) = load(&feeds, &cache, &file, Purpose::Startup).await?;
+        assert_eq!(next, nets(&["192.0.2.0/24"])?);
+        assert!(wait.as_secs() <= 60);
+        let state = cache.state.lock();
+        assert!(!state.entry(&feed_cache::key(&done)).has_failed());
+        assert!(state
+            .entry(&feed_cache::key(&feeds.sources[0]))
+            .has_failed());
+        Ok(())
+    }
+
+    fn lines(net: u32, count: u32) -> String {
+        let line = |i| format!("{}\n", Ipv4Addr::from((net << 24) + 2 * i));
+        (0..count).map(line).collect()
+    }
+
+    /// A source that is refused next to the ones in use must not take their place after a restart.
+    #[tokio::test]
+    async fn lists_in_use_survive_a_refused_source_and_a_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("feeds");
+        let (a_server, a) = source(&["10.1.0.0/24\n10.1.2.0/24\n"]).await?;
+        let (b_server, b) = source(&[SMALL[0], LARGE]).await?;
+        let (c_server, c) = source(&["10.3.0.0/24\n10.3.2.0/24\n"]).await?;
+        let feeds = |sources: &[&String], refresh_interval_secs| Feeds {
+            sources: sources.iter().map(|s| s.to_string()).collect(),
+            refresh_interval_secs,
+            max_entries: 5,
+            ..Default::default()
+        };
+        let all = [&a, &b, &c];
+        let cache = plain_cache()?;
+        let day = 86400;
+        let (start, _) = load(&feeds(&all, day), &cache, &file, Purpose::Startup).await?;
+        assert_eq!(start.len(), 5);
+        a_server.await??;
+        c_server.await??;
+        // Without the first one, there is room for the second one to grow.
+        load(&feeds(&all[1..], day), &cache, &file, Purpose::Reload).await?;
+        let (want, _) = load(&feeds(&all[1..], 1), &cache, &file, Purpose::Refresh).await?;
+        assert_eq!(want.len(), 5);
+        b_server.await??;
+        let all = feeds(&all, day);
+        // Started at once with the other configuration, or after it was refused.
+        let copy = dir.path().join("copy");
+        std::fs::copy(&file, &copy)?;
+        let (next, _) = load(&all, &plain_cache()?, &copy, Purpose::Startup).await?;
+        assert_eq!(next, want);
+        for _ in 0..3 {
+            assert!(load(&all, &cache, &file, Purpose::Reload).await.is_err());
+        }
+        for _ in 0..2 {
+            let (next, _) = load(&all, &plain_cache()?, &file, Purpose::Startup).await?;
+            assert_eq!(next, want);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_reload_is_refused_again() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("feeds");
+        let (_, a) = source(&[&lines(10, 100_000)]).await?;
+        let (_, b) = source(&[SMALL[0], &lines(11, 200_000)]).await?;
+        let (_, c) = source(&[&lines(12, 190_000)]).await?;
+        let mut feeds = Feeds {
+            sources: vec![a, b],
+            refresh_interval_secs: 1,
+            ..Default::default()
+        };
+        let cache = plain_cache()?;
+        let (want, _) = load(&feeds, &cache, &file, Purpose::Startup).await?;
+        let (kept, _) = load(&feeds, &cache, &file, Purpose::Refresh).await?;
+        assert!(want.len() == 100_001 && kept == want);
+        // The new lists are too long together, even for the cache.
+        feeds.refresh_interval_secs = 86400;
+        feeds.sources.push(c);
+        for _ in 0..3 {
+            assert!(load(&feeds, &cache, &file, Purpose::Reload).await.is_err());
+        }
+        // The same after a restart, which itself succeeds.
+        let cache = plain_cache()?;
+        let (next, _) = load(&feeds, &cache, &file, Purpose::Startup).await?;
+        assert_eq!(next, want);
+        assert!(load(&feeds, &cache, &file, Purpose::Reload).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn without_the_longest_list_the_others_need_no_download() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("feeds");
+        let size = MAX_ENTRIES as u32 / 2;
+        let (small, a) = source(&[&lines(10, size)]).await?;
+        let (large, b) = source(&[&lines(11, size + 1)]).await?;
+        let mut feeds = Feeds {
+            sources: vec![a, b],
+            ..Default::default()
+        };
+        let cache = plain_cache()?;
+        let (none, _) = load(&feeds, &cache, &file, Purpose::Startup).await?;
+        assert!(none.is_empty());
+        small.await??;
+        large.await??;
+        feeds.sources.pop();
+        let (next, _) = load(&feeds, &cache, &file, Purpose::Reload).await?;
+        assert_eq!(next.len(), size as usize);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_files_share_the_limit_while_they_are_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = ["a", "b", "c"].map(|name| dir.path().join(name));
+        for path in &paths {
+            std::fs::write(path, lines(10, 300))?;
+        }
+        let feeds = Feeds {
+            sources: paths.iter().map(|p| p.display().to_string()).collect(),
+            max_entries: 500,
+            ..Default::default()
+        };
+        let sources = feeds.split(Duration::from_secs(1));
+        let (lists, _) = sources.read_files(&Cache::new()?, Purpose::Refresh).await?;
+        let held = lists.iter().filter_map(Entry::newest).map(|l| l.nets.len());
+        assert!(held.sum::<usize>() <= 500);
         Ok(())
     }
 }

@@ -155,6 +155,7 @@ impl App {
         let firewall = firewall(&config, &live, &dry);
         let state = RuntimeState::new(config, db, &mut loaded, firewall);
         feeds.publish(loaded);
+        feeds.store(&file).await;
         let rates = parking_lot::Mutex::new(Rates::new(&state.config.limits));
         Ok(Arc::new(Self {
             path,
@@ -198,6 +199,15 @@ impl App {
     }
     pub async fn reload(&self) -> Result<()> {
         let _reload = self.reload_lock.lock().await;
+        self.replace().await?;
+        // A slow disk then holds up neither bans nor reports.
+        let file = self.state.load().config.feed_file();
+        self.feeds.store(&file).await;
+        tracing::info!("configuration reloaded");
+        Ok(())
+    }
+    /// Loads the config and puts it to use. The caller holds the reload lock.
+    async fn replace(&self) -> Result<()> {
         // Take over from a scheduled download instead of waiting for it.
         self.reloading.send_replace(());
         let old = self.state.load_full();
@@ -251,7 +261,6 @@ impl App {
         self.grants.shrink(&self.state.load().config.limits);
         drop(reports);
         self.reloaded.send_replace(());
-        tracing::info!("configuration reloaded");
         Ok(())
     }
     // Mark ownership before starting nft. Cancellation after a kernel commit
@@ -401,6 +410,7 @@ impl App {
             firewall: old.firewall.clone(),
         }));
         self.feeds.publish(loaded);
+        self.feeds.store(&file).await;
         Ok(())
     }
     pub async fn serve(self: Arc<Self>) -> Result<()> {
@@ -553,6 +563,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(fw.blocked("192.0.2.1".parse()?));
+        // The refresh holds this lock until the file says which list is in use.
+        drop(app.reload_lock.lock().await);
+        let stored = std::fs::read_to_string(app.state.load().config.feed_file())?;
+        assert!(stored.contains(r#""current":{"nets":["192.0.2.0/24"]"#));
         // A dead feed does not hold up other changes.
         drop(server);
         std::fs::write(

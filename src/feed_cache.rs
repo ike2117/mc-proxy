@@ -1,7 +1,7 @@
 //! What is known about each downloaded blocklist: the copy in use, a newer one that is not in use
 //! yet, and the last attempt. One file keeps all of it, so that a restart neither loses a list nor
 //! downloads it again.
-use crate::feeds::{Loaded, Purpose, MAX_ENTRIES, MAX_SOURCES};
+use crate::feeds::{Loaded, Purpose, Remote, MAX_ENTRIES, MAX_SOURCES};
 use anyhow::{ensure, Context, Result};
 use ipnet::Ipv4Net;
 use ring::digest;
@@ -10,7 +10,6 @@ use std::{
     collections::HashMap,
     fs,
     io::{ErrorKind, Read as _, Write as _},
-    ops::Add,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -19,8 +18,9 @@ use std::{
 use tokio::time::{timeout, Instant};
 
 pub(crate) const MAX_BYTES: usize = 10 * 1024 * 1024;
-/// More than `State::trim` and `State::record` ever let the file grow to.
-const MAX_FILE: usize = 32 * 1024 * 1024;
+/// More than three times `MAX_ENTRIES`, for the lists in use and both groups in `State::trim`, at
+/// up to 21 bytes for each entry.
+const MAX_FILE: usize = 64 * 1024 * 1024;
 const MAGIC: &str = "mc-proxy-feeds-1";
 /// The longest wait for the disk, or for another load to finish.
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -101,34 +101,41 @@ impl From<Moment> for u64 {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct List {
     pub nets: Vec<Ipv4Net>,
+    /// The number of networks in a list that is too long to keep. It then has no `nets`.
+    #[serde(default)]
+    pub omitted: usize,
     pub bytes: usize,
+}
+impl List {
+    pub fn entries(&self) -> usize {
+        self.nets.len() + self.omitted
+    }
+    /// Only the size, so that it is still known that the list does not fit.
+    pub fn without_nets(&self) -> Self {
+        Self {
+            nets: vec![],
+            omitted: self.entries(),
+            bytes: self.bytes,
+        }
+    }
 }
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Size {
-    entries: usize,
-    bytes: usize,
+    pub entries: usize,
+    pub bytes: usize,
+    omitted: usize,
 }
 impl Size {
     pub fn of<'a>(lists: impl IntoIterator<Item = &'a Arc<List>>) -> Self {
-        lists.into_iter().fold(Self::default(), |sum, list| {
-            let (entries, bytes) = (list.nets.len(), list.bytes);
-            sum + Self { entries, bytes }
+        lists.into_iter().fold(Self::default(), |sum, list| Self {
+            entries: sum.entries + list.entries(),
+            bytes: sum.bytes + list.bytes,
+            omitted: sum.omitted + list.omitted,
         })
     }
+    /// Whether the lists can be used together.
     pub fn fits(&self, max_entries: usize) -> bool {
-        self.entries <= max_entries && self.bytes <= MAX_BYTES
-    }
-    pub fn bytes_left(&self) -> usize {
-        MAX_BYTES.saturating_sub(self.bytes)
-    }
-}
-impl Add for Size {
-    type Output = Self;
-    fn add(self, other: Self) -> Self {
-        Self {
-            entries: self.entries + other.entries,
-            bytes: self.bytes + other.bytes,
-        }
+        self.entries <= max_entries && self.bytes <= MAX_BYTES && self.omitted == 0
     }
 }
 
@@ -139,9 +146,9 @@ pub(crate) struct Entry {
     tried: Option<Moment>,
     /// Failed attempts since the last download.
     failures: u32,
-    /// The copy in use.
+    /// The copy in use. Only `Cache::publish` changes it, so these always fit together.
     pub current: Option<Arc<List>>,
-    /// A newer download. It replaces `current` once a configuration that includes it is in use.
+    /// A newer download, or the last copy of a source that is no longer in use.
     pub staged: Option<Arc<List>>,
 }
 impl Entry {
@@ -184,7 +191,7 @@ pub(crate) struct State {
     pub entries: Entries,
     /// The keys that the running configuration uses.
     live: Vec<String>,
-    /// The last good content of the local files in use, and how often reading them has failed.
+    /// The content of the local files in use, and how often in a row updating them has failed.
     pub local: HashMap<String, Arc<List>>,
     pub local_failures: u32,
     restored: bool,
@@ -195,46 +202,52 @@ impl State {
     pub fn entry(&self, key: &str) -> Entry {
         self.entries.get(key).cloned().unwrap_or_default()
     }
-    /// Notes the result of an attempt. A new list is only staged. `wanted` are the sources of the
-    /// configuration that is being loaded, whose staged lists together obey the overall limits.
-    pub fn record(&mut self, key: &str, result: Result<List>, wanted: &[String]) -> Result<()> {
+    /// Notes the result of an attempt. A new list is only staged.
+    pub fn record(&mut self, key: &str, result: Result<List>) -> Result<()> {
         self.dirty = true;
-        let list = match result {
-            Ok(list) => Arc::new(list),
-            Err(e) => {
-                self.entries.entry(key.to_owned()).or_default().fail();
-                return Err(e);
-            }
-        };
-        let others = wanted.iter().filter(|k| *k != key);
-        let others = others.filter_map(|k| self.entries.get(k)?.staged.as_ref());
-        let fits = Size::of(others.chain([&list])).fits(MAX_ENTRIES);
         let entry = self.entries.entry(key.to_owned()).or_default();
-        // This was a download, even if the list is of no use. The next one can wait.
+        let list = result.inspect_err(|_| entry.fail())?;
         entry.tried = Some(Moment::now());
         entry.failures = 0;
-        entry.staged = fits.then_some(list);
-        ensure!(fits, "the new lists together exceed the feed limits");
+        entry.staged = Some(Arc::new(list));
         Ok(())
     }
     /// Forgets sources that no configuration uses. For a day, some are kept in case they come
     /// back, because a list must not be downloaded again so soon.
     pub fn trim(&mut self, wanted: &[String]) {
-        let (live, mut count, mut size) = (&self.live, 0, Size::default());
+        let (live, mut unused) = (&self.live, 0);
         self.entries.retain(|key, entry| {
             if wanted.contains(key) || live.contains(key) {
                 return true;
             }
-            let next = size + Size::of(entry.current.iter().chain(&entry.staged));
-            let keep = entry.tried.is_some_and(|at| at.age() < DAY)
-                && count < MAX_SOURCES
-                && next.fits(MAX_ENTRIES);
-            if keep {
-                (count, size) = (count + 1, next);
-            }
-            keep
+            let recent = entry.tried.is_some_and(|at| at.age() < DAY);
+            unused += usize::from(recent);
+            recent && unused <= MAX_SOURCES
         });
-        debug_assert!(count <= MAX_SOURCES);
+        // Separately, so that an unused list takes no room from the others.
+        let (mut used, mut rest) = (vec![], vec![]);
+        for (key, entry) in &mut self.entries {
+            let group = if wanted.contains(key) {
+                &mut used
+            } else {
+                &mut rest
+            };
+            group.extend(&mut entry.staged);
+        }
+        keep_shortest(used);
+        keep_shortest(rest);
+    }
+}
+/// Keeps only the size of the longest lists if all of them have more than `MAX_ENTRIES`. They
+/// cannot be used together anyway.
+fn keep_shortest(mut lists: Vec<&mut Arc<List>>) {
+    lists.sort_unstable_by_key(|list| list.nets.len());
+    let mut held = 0;
+    for list in lists {
+        held += list.nets.len();
+        if held > MAX_ENTRIES {
+            *list = Arc::new(list.without_nets());
+        }
     }
 }
 
@@ -258,20 +271,26 @@ impl Cache {
             writing: Default::default(),
         })
     }
-    /// Call this once the configuration that `loaded` belongs to is in use.
-    pub(crate) fn publish(&self, loaded: Loaded) {
-        let mut state = self.state.lock();
-        for (key, list) in loaded.accepted {
-            let entry = state.entries.entry(key).or_default();
-            if entry.staged.as_ref().is_some_and(|s| Arc::ptr_eq(s, &list)) {
-                entry.staged = None;
+    /// Call this once the configuration that `loaded` belongs to is in use, and then `store`.
+    pub(crate) fn publish(&self, mut loaded: Loaded) {
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
+        for (key, entry) in &mut state.entries {
+            let list = loaded.accepted.remove(key);
+            let in_use =
+                |other: Option<&_>| list.as_ref().map(Arc::as_ptr) == other.map(Arc::as_ptr);
+            if in_use(entry.current.as_ref()) {
+                continue;
             }
-            entry.current = Some(list);
+            entry.staged = entry.newest().filter(|l| !in_use(Some(l))).cloned();
+            entry.current = list;
+            state.dirty = true;
         }
+        state.live.clear();
+        state.trim(&loaded.remote);
         state.live = loaded.remote;
         state.local = loaded.local;
         state.local_failures = loaded.local_failures;
-        state.trim(&[]);
     }
     /// Reads what an earlier run left behind, unless that is done. A missing or damaged file
     /// counts as empty. If the disk fails at startup, a later load tries again.
@@ -287,6 +306,8 @@ impl Cache {
         state.restored = done.is_ok() || purpose != Purpose::Startup;
         // Times from before a change of the clock are only right once they are written again.
         state.dirty = true;
+        // The configuration that runs, if any, does without the lists in the file.
+        state.live.clear();
         state.entries = match done {
             Ok(entries) => entries,
             Err(e) => {
@@ -296,26 +317,30 @@ impl Cache {
         };
         Ok(())
     }
-    /// Before downloads, notes them on disk as failed. If the proxy stops before it can store
-    /// the result, the next start then waits like after any other failure.
-    pub(crate) async fn save_attempts(&self, file: &Path, due: &[&str]) -> Result<()> {
-        let mut entries = self.state.lock().entries.clone();
-        for key in due {
-            entries.entry((*key).to_owned()).or_default().fail();
-        }
-        self.write(file, entries).await
-    }
-    pub(crate) async fn save(&self, file: &Path) -> Result<()> {
-        let entries = {
+    /// Stores everything, but never replaces a file that is still to be read. The downloads that are still `open` are noted as failed. If the proxy
+    /// stops before it can store their result, the next start then waits like after any other
+    /// failure.
+    pub(crate) async fn save(&self, file: &Path, open: &[&Remote<'_>]) -> Result<()> {
+        let mut entries = {
             let state = self.state.lock();
-            if !state.dirty {
+            if !state.restored || (!state.dirty && open.is_empty()) {
                 return Ok(());
             }
             state.entries.clone()
         };
+        for source in open {
+            entries.entry(source.key.clone()).or_default().fail();
+        }
         self.write(file, entries).await?;
-        self.state.lock().dirty = false;
+        self.state.lock().dirty = !open.is_empty();
         Ok(())
+    }
+    /// Stores what has changed. Without the file, the proxy still runs.
+    pub(crate) async fn store(&self, file: &Path) {
+        if let Err(e) = self.save(file, &[]).await {
+            tracing::warn!(error = %format!("{e:#}"),
+                "cannot store blocklists; a restart may download them again or use older ones");
+        }
     }
     async fn write(&self, file: &Path, entries: Entries) -> Result<()> {
         let path = file.to_owned();
@@ -373,13 +398,13 @@ pub(crate) fn read(path: &Path, max: usize) -> Result<Vec<u8>> {
     ensure!(out.len() <= max, "feed too large");
     Ok(out)
 }
-/// Never leaves a partial file under the final name, even after a power loss.
+/// Never leaves a partial file under the final name. What is written survives a power loss.
 fn write_state(file: &Path, entries: &Entries) -> Result<()> {
     let data = encode(entries)?;
-    if let Some(parent) = file.parent() {
-        let mut dir = fs::DirBuilder::new();
-        dir.recursive(true).mode(0o700).create(parent)?;
-    }
+    let parent = file.parent().filter(|p| !p.as_os_str().is_empty());
+    let parent = parent.unwrap_or(Path::new("."));
+    let mut dir = fs::DirBuilder::new();
+    dir.recursive(true).mode(0o700).create(parent)?;
     let mut new = file.to_owned().into_os_string();
     new.push(".new");
     let new = PathBuf::from(new);
@@ -392,6 +417,8 @@ fn write_state(file: &Path, entries: &Entries) -> Result<()> {
     out.write_all(&data)?;
     out.sync_all()?;
     fs::rename(&new, file)?;
+    // The new name is only on disk once the directory is.
+    fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -403,6 +430,7 @@ mod tests {
     fn list(net: &str) -> Result<List> {
         Ok(List {
             nets: vec![net.parse()?],
+            omitted: 0,
             bytes: net.len() + 1,
         })
     }
@@ -486,14 +514,14 @@ mod tests {
         {
             let mut state = cache.state.lock();
             for net in ["192.0.2.0/24", "198.51.100.0/24"] {
-                state.record(&wanted[0], list(net), &wanted)?;
+                state.record(&wanted[0], list(net))?;
                 let staged = state.entries.get_mut(&wanted[0]).context("no entry")?;
                 staged.current = staged.current.take().or_else(|| staged.staged.take());
             }
             let down = Err(anyhow::anyhow!("down"));
-            assert!(state.record(&wanted[1], down, &wanted).is_err());
+            assert!(state.record(&wanted[1], down).is_err());
         }
-        cache.save(&file).await?;
+        cache.save(&file, &[]).await?;
         let next = Cache::new()?;
         next.restore(&file, Purpose::Startup).await?;
         let (a, b) = {
@@ -515,7 +543,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("feeds");
         let mut state = State::default();
-        state.record("a", list("192.0.2.0/24"), &[])?;
+        state.record("a", list("192.0.2.0/24"))?;
         let good = encode(&state.entries)?;
         assert_eq!(decode(&good)?.len(), 1);
         for cut in [0, 10, good.len() / 2, good.len() - 1] {
@@ -542,9 +570,14 @@ mod tests {
         assert!(cache.restore(&file, Purpose::Startup).await.is_err());
         fs::remove_dir(&file)?;
         let mut state = State::default();
-        state.record("a", list("192.0.2.0/24"), &[])?;
+        state.record("a", list("192.0.2.0/24"))?;
         fs::write(&file, encode(&state.entries)?)?;
+        // What is noted until then does not replace it.
+        let postponed = Err(anyhow::anyhow!("not downloading"));
+        assert!(cache.state.lock().record("b", postponed).is_err());
+        cache.store(&file).await;
         cache.restore(&file, Purpose::Refresh).await?;
+        assert!(cache.state.lock().entry("a").newest().is_some());
         assert_eq!(cache.state.lock().entries.len(), 1);
         Ok(())
     }
@@ -554,15 +587,15 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("feeds");
         let cache = Cache::new()?;
-        cache.state.lock().dirty = true;
+        cache.restore(&file, Purpose::Startup).await?;
         let stalled = cache.writing.clone().lock_owned().await;
         let start = Instant::now();
-        assert!(cache.save(&file).await.is_err());
+        assert!(cache.save(&file, &[]).await.is_err());
         assert!(start.elapsed() <= IO_TIMEOUT + SLACK);
         assert_eq!(fs::read_dir(dir.path())?.count(), 0);
         // What could not be written is written later.
         drop(stalled);
-        cache.save(&file).await?;
+        cache.save(&file, &[]).await?;
         assert!(file.exists());
         Ok(())
     }
@@ -571,7 +604,7 @@ mod tests {
     fn unused_sources_are_kept_for_a_day_within_the_limits() -> Result<()> {
         let mut state = State::default();
         for i in 0..MAX_SOURCES + 10 {
-            state.record(&i.to_string(), list("192.0.2.0/24"), &[])?;
+            state.record(&i.to_string(), list("192.0.2.0/24"))?;
         }
         state.live = vec!["0".into()];
         state.trim(&["1".into()]);
@@ -586,18 +619,47 @@ mod tests {
     }
 
     #[test]
-    fn staged_lists_share_the_limits() -> Result<()> {
+    fn the_longest_lists_are_given_up_but_not_forgotten() -> Result<()> {
         let mut state = State::default();
-        let wanted = ["a".to_owned(), "b".to_owned()];
-        let half = || List {
-            nets: vec![],
-            bytes: MAX_BYTES / 2 + 1,
+        let wanted = ["a", "b", "c"].map(str::to_owned);
+        let (half, net) = (MAX_ENTRIES / 2, "192.0.2.0/24".parse()?);
+        for (key, count) in [("a", half + 2), ("b", half), ("c", 1), ("unused", half)] {
+            let mut long = list("192.0.2.0/24")?;
+            long.nets = vec![net; count];
+            state.record(key, Ok(long))?;
+        }
+        state.trim(&wanted);
+        let state = State {
+            entries: decode(&encode(&state.entries)?)?,
+            ..Default::default()
         };
-        state.record("a", Ok(half()), &wanted)?;
-        assert!(state.record("b", Ok(half()), &wanted).is_err());
-        let b = state.entry("b");
+        let held = ["a", "b", "c", "unused"].map(|key| {
+            let list = state.entry(key).staged;
+            list.map(|l| (l.nets.len(), l.entries()))
+        });
+        let want = [(0, half + 2), (half, half), (1, 1), (half, half)];
+        assert_eq!(held, want.map(Some));
         // It counts as a download, so there is no retry before the next regular one.
-        assert!(b.staged.is_none() && !b.has_failed() && !b.is_due(DAY, Purpose::Reload));
+        let a = state.entry("a");
+        assert!(!a.has_failed() && !a.is_due(DAY, Purpose::Reload));
+        // It is never used, even where its size would fit.
+        assert!(!Size::of(&a.staged).fits(MAX_ENTRIES));
+        Ok(())
+    }
+
+    /// Whether the directory is synced shows only when that is not possible.
+    #[test]
+    fn a_rename_that_cannot_be_synced_is_an_error() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("run");
+        write_state(&dir.join("feeds"), &Entries::default())?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300))?;
+        // Root may read it nevertheless.
+        if fs::File::open(&dir).is_err() {
+            assert!(write_state(&dir.join("feeds"), &Entries::default()).is_err());
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         Ok(())
     }
 }
