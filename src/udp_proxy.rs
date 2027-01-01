@@ -14,13 +14,15 @@ use tokio::io::Interest;
 use crate::{
     config::{Limits, Udp},
     grants::Ticket,
-    ppv2, stun, App, RuntimeState,
+    ppv2,
+    roam::{Id, Path},
+    stun, App, RuntimeState,
 };
 use anyhow::{ensure, Result};
 use parking_lot::Mutex;
 use socket2::{Domain, Socket, Type};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{Ipv4Addr, SocketAddrV4},
     sync::Arc,
     time::Duration,
@@ -199,8 +201,6 @@ struct Trial {
 /// What a session holds while it exists.
 struct Admission {
     permit: Permit,
-    // Keeps the join valid. Resumed sessions have none.
-    _ticket: Option<Ticket>,
     trial: Option<Trial>,
 }
 impl Admission {
@@ -242,14 +242,19 @@ impl Admission {
     }
 }
 struct Session {
-    index: usize,
+    id: Id,
     socket: UdpSocket,
     last: Mutex<Instant>,
     route: Udp,
-    peer: SocketAddrV4,
-    dst: Ipv4Addr,
+    // Where the client is. Only the listener changes it.
+    path: Mutex<Path>,
+    // Where the session was opened from. The backend knows the client by this address, and
+    // would take another one for a new client.
+    home: Path,
     opened: Instant,
     admission: Mutex<Admission>,
+    // Keeps the join valid. Resumed sessions have none.
+    ticket: Option<Ticket>,
 }
 fn allowed(app: &App, r: &Udp, ip: Ipv4Addr) -> bool {
     let s = app.state.load();
@@ -277,7 +282,7 @@ impl Session {
         let mut updates = app.reloaded.subscribe();
         loop {
             let state = app.state.load_full();
-            if state.config.udp_routes.get(self.index) != Some(&self.route) {
+            if state.config.udp_routes.get(self.id.0) != Some(&self.route) {
                 return Ok(());
             }
             let ttl = Duration::from_secs(state.config.limits.udp_session_timeout_secs as u64);
@@ -292,19 +297,23 @@ impl Session {
                 }
                 result = self.socket.recv(&mut buf) => {
                     let n = result?;
-                    if n > 2048 || !allowed(app, &self.route, *self.peer.ip()) {
+                    let path = *self.path.lock();
+                    if n > 2048 || !allowed(app, &self.route, *path.peer.ip()) {
                         continue;
                     }
                     if !self.admission.lock().received(&buf[..n]) {
                         continue;
                     }
                     *self.last.lock() = Instant::now();
-                    ensure!(respond(front, &buf[..n], self.peer, self.dst).await? == n);
+                    let to = self.ticket.as_ref().and_then(|t| {
+                        t.roam().received(self.id, &buf[..n], |ip| allowed(app, &self.route, ip))
+                    });
+                    ensure!(respond(front, &buf[..n], to.unwrap_or(path)).await? == n);
                 }
             }
         }
     }
-    async fn send(&self, data: &[u8], first: bool, local: SocketAddrV4) -> Result<()> {
+    async fn send(&self, data: &[u8], first: bool) -> Result<()> {
         ensure!(data.len() <= 2048);
         if !self.admission.lock().sent(data) {
             return Ok(());
@@ -312,7 +321,8 @@ impl Session {
         let mut packet = [0; 2076];
         let payload =
             if self.route.proxy_protocol && (first || self.route.proxy_protocol_per_packet) {
-                packet[..28].copy_from_slice(&ppv2::header(self.peer, local, true));
+                let local = SocketAddrV4::new(self.home.dst, self.route.listen_addr.port());
+                packet[..28].copy_from_slice(&ppv2::header(self.home.peer, local, true));
                 packet[28..28 + data.len()].copy_from_slice(data);
                 &packet[..28 + data.len()]
             } else {
@@ -336,10 +346,29 @@ struct Listener {
     // When the route was new or last changed, and when its resume window closes.
     since: Instant,
     resume_until: Instant,
-    sessions: HashMap<(SocketAddrV4, Ipv4Addr), Arc<Session>>,
-    jobs: JoinSet<(SocketAddrV4, Ipv4Addr)>,
+    opened: u64,
+    // By the current path.
+    sessions: HashMap<Path, Arc<Session>>,
+    homes: HashSet<Path>,
+    jobs: JoinSet<Arc<Session>>,
 }
 impl Listener {
+    fn new(app: Arc<App>, front: UdpSocket, index: usize) -> Self {
+        let mut l = Self {
+            app,
+            front: Arc::new(front),
+            index,
+            route: None,
+            since: Instant::now(),
+            resume_until: Instant::now(),
+            opened: 0,
+            sessions: HashMap::new(),
+            homes: HashSet::new(),
+            jobs: JoinSet::new(),
+        };
+        l.update();
+        l
+    }
     /// Starts the resume window when the route is new or has changed, which ends its sessions.
     /// Any other reload can only shorten the window, so that it never opens again.
     fn update(&mut self) {
@@ -347,6 +376,12 @@ impl Listener {
         let route = state.config.udp_routes.get(self.index);
         let window = Duration::from_secs(state.config.limits.signaling_resume_secs as u64);
         if self.route.as_ref() != route {
+            // These sessions are ending, and must not trade places with new ones.
+            for s in self.sessions.values().filter(|s| Some(&s.route) != route) {
+                if let Some(ticket) = &s.ticket {
+                    ticket.roam().closed(s.id);
+                }
+            }
             self.route = route.cloned();
             self.since = Instant::now();
             self.resume_until = self.since + window;
@@ -360,7 +395,7 @@ impl Listener {
         r: &Udp,
         ip: Ipv4Addr,
         data: &[u8],
-    ) -> Result<Admission, &'static str> {
+    ) -> Result<(Admission, Option<Ticket>), &'static str> {
         if r.validate_raknet_magic && !valid_magic(data) {
             return Err("raknet");
         }
@@ -371,7 +406,7 @@ impl Listener {
         };
         let l = &s.config.limits;
         let Some(wanted) = &r.require_signaling else {
-            return self.charge(ip, None, l);
+            return Ok((self.charge(ip, l)?, None));
         };
         let mut routes = s.config.signaling_routes.iter();
         let route = routes
@@ -379,14 +414,14 @@ impl Listener {
             .ok_or("signaling_grant")?;
         // The source of a datagram can be forged, so the address that signaled pays.
         if let Some(ticket) = self.app.grants.find(route, name, l) {
-            return self.charge(ticket.owner(), Some(ticket), l);
+            return Ok((self.charge(ticket.owner(), l)?, Some(ticket)));
         }
         let server = stun::server_name(name);
         let window = Instant::now() < self.resume_until;
         let mut usage = self.app.udp.0.lock();
         usage.resume(self.index, server, window, l)?;
         drop(usage);
-        Ok(Admission {
+        let admission = Admission {
             permit: Permit {
                 app: self.app.clone(),
                 share: Share::Resumed {
@@ -395,19 +430,14 @@ impl Listener {
                     confirmed: false,
                 },
             },
-            _ticket: None,
             trial: Some(Trial {
                 name: name.into(),
                 checks: [None; 4],
             }),
-        })
+        };
+        Ok((admission, None))
     }
-    fn charge(
-        &self,
-        ip: Ipv4Addr,
-        ticket: Option<Ticket>,
-        l: &Limits,
-    ) -> Result<Admission, &'static str> {
+    fn charge(&self, ip: Ipv4Addr, l: &Limits) -> Result<Admission, &'static str> {
         if !self.app.udp.0.lock().add(ip, l) {
             return Err("udp_limit");
         }
@@ -416,26 +446,60 @@ impl Listener {
                 app: self.app.clone(),
                 share: Share::Address(ip),
             },
-            _ticket: ticket,
             trial: None,
         })
     }
-    async fn forward(&mut self, peer: SocketAddrV4, dst: Ipv4Addr, data: &[u8]) -> Result<()> {
+    /// Moves the session with the game to the path that the player has moved to, and returns
+    /// it. The two sessions trade places, because the old path may still work.
+    fn follow(&mut self, path: Path, id: Id) -> Option<Arc<Session>> {
+        let old = self.sessions.values().find(|s| s.id == id).cloned()?;
+        let from = std::mem::replace(&mut *old.path.lock(), path);
+        debug_assert!(from != path);
+        if let Some(new) = self.sessions.insert(path, old.clone()) {
+            *new.path.lock() = from;
+            self.sessions.insert(from, new);
+        }
+        tracing::debug!(from = %from.peer, to = %path.peer, "UDP session moved");
+        Some(old)
+    }
+    fn close(&mut self, session: &Session) {
+        let removed = self.sessions.remove(&session.path.lock());
+        debug_assert!(removed.is_some_and(|s| s.id == session.id));
+        self.homes.remove(&session.home);
+        if let Some(ticket) = &session.ticket {
+            ticket.roam().closed(session.id);
+        }
+    }
+    /// Sends a datagram through the open session of its path, if there is one.
+    async fn pass(&mut self, r: &Udp, path: Path, data: &[u8]) -> Option<Result<()>> {
+        let s = self.sessions.get(&path)?;
+        if &s.route != r {
+            return Some(Ok(()));
+        }
+        let moved = |t: &Ticket| t.roam().sent(s.id, path, data);
+        let Some(id) = s.ticket.as_ref().and_then(moved) else {
+            return Some(s.send(data, false).await);
+        };
+        Some(self.follow(path, id)?.send(data, false).await)
+    }
+    async fn forward(&mut self, path: Path, data: &[u8]) -> Result<()> {
         let state = self.app.state.load_full();
         let r = &state.config.udp_routes[self.index];
-        let ip = *peer.ip();
+        let ip = *path.peer.ip();
         if !allowed(&self.app, r, ip) {
             self.app.metrics.drop_one("udp_policy");
             return Ok(());
         }
-        let local = SocketAddrV4::new(dst, r.listen_addr.port());
-        if let Some(s) = self.sessions.get(&(peer, dst)) {
-            if &s.route == r {
-                return s.send(data, false, local).await;
-            }
+        if let Some(sent) = self.pass(r, path, data).await {
+            return sent;
+        }
+        // The session of a player who has moved on still uses this address at the backend. A
+        // second one would take the game back, to where a copied check may have come from.
+        if self.homes.contains(&path) {
+            self.app.metrics.drop_one("udp_moved");
             return Ok(());
         }
-        let admission = match self.admit(&state, r, ip, data) {
+        let (admission, ticket) = match self.admit(&state, r, ip, data) {
             Ok(admission) => admission,
             Err(reason) => {
                 self.app.metrics.drop_one(reason);
@@ -445,42 +509,39 @@ impl Listener {
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
         socket.connect(r.target).await?;
         let session = Arc::new(Session {
-            index: self.index,
+            id: (self.index, self.opened),
             socket,
             last: Mutex::new(Instant::now()),
             route: r.clone(),
-            peer,
-            dst,
+            path: Mutex::new(path),
+            home: path,
             opened: Instant::now(),
             admission: Mutex::new(admission),
+            ticket,
         });
-        session.send(data, true, local).await?;
-        let previous = self.sessions.insert((peer, dst), session.clone());
+        self.opened += 1;
+        session.send(data, true).await?;
+        let previous = self.sessions.insert(path, session.clone());
         debug_assert!(previous.is_none());
+        self.homes.insert(path);
+        if let Some(ticket) = &session.ticket {
+            let moved = ticket.roam().sent(session.id, path, data);
+            debug_assert!(moved.is_none());
+        }
         let app = self.app.clone();
         let front = self.front.clone();
         self.jobs.spawn(async move {
             if let Err(e) = session.reply(&app, &front).await {
                 tracing::debug!(%e,"UDP session ended")
             }
-            (peer, dst)
+            session
         });
         Ok(())
     }
 }
 pub async fn listen(app: Arc<App>, front: UdpSocket, index: usize) -> Result<()> {
     let mut updates = app.reloaded.subscribe();
-    let mut l = Listener {
-        app,
-        front: Arc::new(front),
-        index,
-        route: None,
-        since: Instant::now(),
-        resume_until: Instant::now(),
-        sessions: HashMap::new(),
-        jobs: JoinSet::new(),
-    };
-    l.update();
+    let mut l = Listener::new(app, front, index);
     let mut buf = [0; 2049];
     loop {
         tokio::select! {
@@ -491,8 +552,7 @@ pub async fn listen(app: Arc<App>, front: UdpSocket, index: usize) -> Result<()>
                 l.update();
             }
             Some(done) = l.jobs.join_next() => {
-                let removed = l.sessions.remove(&done?);
-                debug_assert!(removed.is_some());
+                l.close(&*done?);
             }
             result = receive(&l.front, &mut buf) => {
                 let (n,peer,dst) = match result {
@@ -510,7 +570,7 @@ pub async fn listen(app: Arc<App>, front: UdpSocket, index: usize) -> Result<()>
                     l.app.metrics.drop_one("udp_size");
                     continue;
                 }
-                if let Err(e) = l.forward(peer, dst, &buf[..n]).await {
+                if let Err(e) = l.forward(Path { peer, dst }, &buf[..n]).await {
                     tracing::debug!(%peer, %e, "UDP forwarding error");
                 }
             }
@@ -556,16 +616,11 @@ async fn receive(s: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr
     })
     .await
 }
-async fn respond(
-    s: &UdpSocket,
-    buf: &[u8],
-    peer: SocketAddrV4,
-    src: Ipv4Addr,
-) -> io::Result<usize> {
+async fn respond(s: &UdpSocket, buf: &[u8], to: Path) -> io::Result<usize> {
     let info = libc::in_pktinfo {
         ipi_ifindex: 0,
         ipi_spec_dst: libc::in_addr {
-            s_addr: u32::from_ne_bytes(src.octets()),
+            s_addr: u32::from_ne_bytes(to.dst.octets()),
         },
         ipi_addr: libc::in_addr { s_addr: 0 },
     };
@@ -575,9 +630,94 @@ async fn respond(
             &[IoSlice::new(buf)],
             &[ControlMessage::Ipv4PacketInfo(&info)],
             MsgFlags::empty(),
-            Some(&SockaddrIn::from(peer)),
+            Some(&SockaddrIn::from(to.peer)),
         )
         .map_err(Into::into)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        blocklist::memory::MemoryBlocklist,
+        grants::Join,
+        roam::tests::{message, signed, PASSWORD},
+    };
+
+    async fn state(app: &App, target: u16) -> Result<RuntimeState> {
+        let config = format!(
+            "listen_addr='127.0.0.1:1'
+            dry_run=true
+            [routes.'test.local']
+            target='127.0.0.1:2'
+            [[signaling_routes]]
+            name='join'
+            listen_addr='127.0.0.1:3'
+            target='127.0.0.1:4'
+            [[udp_routes]]
+            name='game'
+            listen_addr='127.0.0.1:3'
+            target='127.0.0.1:{target}'
+            require_active_tcp=false
+            validate_stun=true
+            require_signaling='join'"
+        );
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), config)?;
+        RuntimeState::load(file.path().into(), app.live.clone(), app.dry.clone(), None).await
+    }
+    /// Returns whether the game moves to a second address, after a reload in between that the
+    /// first session has not noticed yet.
+    async fn moves(target: u16, next: u16) -> Result<bool> {
+        let firewall = Arc::new(MemoryBlocklist::default());
+        let app = App::start("config/config.toml".into(), firewall).await?;
+        app.state.store(Arc::new(state(&app, target).await?));
+        let sdp = |name| {
+            let password = String::from_utf8_lossy(PASSWORD);
+            format!("m=1\na=ice-ufrag:{name}\na=ice-pwd:{password}\n")
+        };
+        let join = Join::new(sdp("clie").as_bytes(), sdp("serv").as_bytes());
+        let join = join.ok_or_else(|| anyhow::anyhow!("no join"))?;
+        let limits = app.state.load().config.limits.clone();
+        app.grants.insert(0, &join, Ipv4Addr::LOCALHOST, &limits);
+        let front = bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
+        let mut l = Listener::new(app.clone(), front, 0);
+        let [old, new] = [5, 6].map(|port| Path {
+            peer: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+            dst: Ipv4Addr::LOCALHOST,
+        });
+        let name = b"\0\x06\0\x09serv:clie\0\0\0";
+        let request = [&message(0, 40, 7), &name[..], &[0, 8, 0, 20], &[0; 20]].concat();
+        let received = |l: &Listener, path, data: &[u8]| {
+            let s = &l.sessions[&path];
+            let ticket = s.ticket.as_ref();
+            ticket.and_then(|t| t.roam().received(s.id, data, |_| true))
+        };
+        l.forward(old, &request).await?;
+        received(&l, old, &[23]);
+        let id = l.sessions[&old].id;
+        app.state.store(Arc::new(state(&app, next).await?));
+        l.update();
+        l.forward(new, &request).await?;
+        received(&l, new, &message(0, 0, 1));
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        l.forward(new, &signed(1, PASSWORD)).await?;
+        Ok(l.sessions[&new].id == id)
+    }
+    #[tokio::test]
+    async fn a_session_that_a_reload_ends_does_not_trade_places() -> Result<()> {
+        let backend = [
+            UdpSocket::bind("127.0.0.1:0").await?,
+            UdpSocket::bind("127.0.0.1:0").await?,
+        ];
+        let [first, second] = [
+            backend[0].local_addr()?.port(),
+            backend[1].local_addr()?.port(),
+        ];
+        assert!(moves(first, first).await?);
+        assert!(!moves(first, second).await?);
+        Ok(())
+    }
 }

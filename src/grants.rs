@@ -1,7 +1,7 @@
 //! Joins seen on a signaling route. ICE names both sides of a join in every check
 //! (`server_ufrag:client_ufrag`), so a UDP route can tell a player's first datagram from a
 //! forged one without comparing addresses, which may differ between TCP and UDP.
-use crate::config::Limits;
+use crate::{config::Limits, roam::Roam};
 use parking_lot::Mutex;
 use std::{cmp::Reverse, collections::HashMap, net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::time::Instant;
@@ -19,6 +19,7 @@ struct Grant {
     owner: Ipv4Addr,
     order: u64,
     life: Mutex<Life>,
+    roam: Roam,
 }
 impl Grant {
     fn used(&self) -> bool {
@@ -47,6 +48,9 @@ impl Ticket {
     /// Who pays for the sessions of the join.
     pub(crate) fn owner(&self) -> Ipv4Addr {
         self.grant.owner
+    }
+    pub(crate) fn roam(&self) -> &Roam {
+        &self.grant.roam
     }
 }
 impl Drop for Ticket {
@@ -152,7 +156,8 @@ impl Grants {
     }
     /// Records a join on the signaling route with the given index. Replaces one of the same
     /// name.
-    pub(crate) fn insert(&self, route: usize, name: &[u8], owner: Ipv4Addr, l: &Limits) {
+    pub(crate) fn insert(&self, route: usize, join: &Join, owner: Ipv4Addr, l: &Limits) {
+        let name = &join.name[..];
         debug_assert!(name.len() <= 2 * MAX_UFRAG + 1);
         let mut table = self.0.lock();
         if let Some(old) = table.get(route, name).cloned() {
@@ -170,6 +175,7 @@ impl Grants {
                 sessions: 0,
                 until: Instant::now() + ttl(l),
             }),
+            roam: Roam::new(join.password.as_deref()),
         }));
     }
     /// Runs for every check that has no session yet, so it must not allocate.
@@ -187,14 +193,32 @@ fn ttl(l: &Limits) -> Duration {
 // RFC 8839 allows 4 to 256 characters.
 const MIN_UFRAG: usize = 4;
 const MAX_UFRAG: usize = 256;
+// And 22 to 256 for a password.
+const MIN_PASSWORD: usize = 22;
 
-/// Returns the STUN username of checks that the client sends.
-pub(crate) fn username(offer: &[u8], answer: &[u8]) -> Option<Vec<u8>> {
-    Some([ufrag(answer)?, ufrag(offer)?].join(&b':'))
+/// What the proxy remembers of an accepted join.
+pub(crate) struct Join {
+    // The STUN username of checks that the client sends.
+    name: Vec<u8>,
+    // What the client signs its answers with. Grants nothing without a usable one.
+    password: Option<Vec<u8>>,
 }
-/// Finds the ICE user fragment as libdatachannel does: from the first media section, or
-/// from the first line that has one.
+impl Join {
+    pub(crate) fn new(offer: &[u8], answer: &[u8]) -> Option<Self> {
+        let password = value(offer, b"a=ice-pwd:", MIN_PASSWORD);
+        Some(Self {
+            name: [ufrag(answer)?, ufrag(offer)?].join(&b':'),
+            password: password.map(Into::into),
+        })
+    }
+}
+
 fn ufrag(sdp: &[u8]) -> Option<&[u8]> {
+    value(sdp, b"a=ice-ufrag:", MIN_UFRAG)
+}
+/// Finds an ICE credential as libdatachannel does: from the first media section, or from the
+/// first line that has one.
+fn value<'a>(sdp: &'a [u8], attribute: &[u8], min: usize) -> Option<&'a [u8]> {
     let (mut found, mut media) = (None, 0);
     for line in sdp.split(|b| *b == b'\n') {
         // As isspace() in C, which counts a vertical tab. trim_ascii_end() does not.
@@ -202,14 +226,14 @@ fn ufrag(sdp: &[u8]) -> Option<&[u8]> {
         let line = &line[..end.map_or(0, |i| i + 1)];
         if line.starts_with(b"m=") {
             media += 1;
-        } else if let Some(value) = line.strip_prefix(b"a=ice-ufrag:") {
+        } else if let Some(value) = line.strip_prefix(attribute) {
             if found.is_none() || media == 1 {
                 found = Some(value);
             }
         }
     }
     found.filter(|v| {
-        (MIN_UFRAG..=MAX_UFRAG).contains(&v.len())
+        (min..=MAX_UFRAG).contains(&v.len())
             && v.iter()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
     })
@@ -220,6 +244,12 @@ mod tests {
     use super::*;
     const A: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
     const B: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+    fn join(name: &[u8]) -> Join {
+        Join {
+            name: name.into(),
+            password: None,
+        }
+    }
     fn limits(total: usize, per_ip: usize) -> Limits {
         Limits {
             max_signaling_grants: total,
@@ -230,11 +260,14 @@ mod tests {
     }
     #[test]
     fn fragments() {
-        let name = username(
-            b"v=0\r\nm=application 9\r\na=ice-ufrag:clie\r\na=ice-pwd:x\r\n",
-            b"v=0\na=ice-ufrag:serv+/\nm=application 9\n",
-        );
-        assert_eq!(name.as_deref(), Some(&b"serv+/:clie"[..]));
+        for (password, usable) in [("abcdefghijklmnopqrst+/", true), ("short", false)] {
+            let offer = format!("v=0\r\nm=1 9\r\na=ice-ufrag:clie\r\na=ice-pwd:{password}\r\n");
+            let answer = b"v=0\na=ice-ufrag:serv+/\na=ice-pwd:other\nm=application 9\n";
+            let join = Join::new(offer.as_bytes(), answer);
+            let got = join.map(|j| (j.name, j.password));
+            let expected = usable.then(|| password.into());
+            assert_eq!(got, Some((b"serv+/:clie".to_vec(), expected)));
+        }
         // The first media section wins over the session, and later sections do not count.
         let sdp = b"a=ice-ufrag:aaaa\nm=1\na=ice-ufrag:bbbb\nm=2\na=ice-ufrag:cccc";
         assert_eq!(ufrag(sdp), Some(&b"bbbb"[..]));
@@ -253,7 +286,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn grants_expire_only_when_unused() {
         let (grants, l) = (Grants::default(), limits(8, 8));
-        grants.insert(0, b"one", A, &l);
+        grants.insert(0, &join(b"one"), A, &l);
         assert!(grants.find(1, b"one", &l).is_none());
         assert!(grants.find(0, b"two", &l).is_none());
         tokio::time::advance(Duration::from_secs(9)).await;
@@ -261,7 +294,7 @@ mod tests {
         assert_eq!(ticket.as_ref().map(Ticket::owner), Some(A));
         // A long game keeps the grant. It then lasts for one more lifetime.
         tokio::time::advance(Duration::from_secs(9999)).await;
-        grants.insert(0, b"two", A, &l);
+        grants.insert(0, &join(b"two"), A, &l);
         assert!(grants.find(0, b"one", &l).is_some());
         drop(ticket);
         tokio::time::advance(Duration::from_secs(9)).await;
@@ -270,15 +303,15 @@ mod tests {
         assert!(grants.find(0, b"one", &l).is_none());
         // Expired grants do not count, also before the next join clears them out.
         assert_eq!((grants.total(), grants.0.lock().total), (0, 2));
-        grants.insert(0, b"new", A, &l);
+        grants.insert(0, &join(b"new"), A, &l);
         assert_eq!((grants.total(), grants.0.lock().total), (1, 1));
     }
     #[test]
     fn one_address_replaces_only_its_own_grants() {
         let (grants, l) = (Grants::default(), limits(5, 2));
-        grants.insert(0, b"victim", B, &l);
+        grants.insert(0, &join(b"victim"), B, &l);
         for i in 0..100u8 {
-            grants.insert(0, &[i], A, &l);
+            grants.insert(0, &join(&[i]), A, &l);
         }
         assert_eq!(grants.total(), 3);
         assert!(grants.find(0, b"victim", &l).is_some());
@@ -288,10 +321,10 @@ mod tests {
     fn a_full_table_drops_the_oldest_unused_grant() {
         let (grants, l) = (Grants::default(), limits(3, 3));
         for i in 0..3u8 {
-            grants.insert(0, &[i], Ipv4Addr::new(192, 0, 2, i), &l);
+            grants.insert(0, &join(&[i]), Ipv4Addr::new(192, 0, 2, i), &l);
         }
         let playing = grants.find(0, &[0], &l);
-        grants.insert(0, &[3], A, &l);
+        grants.insert(0, &join(&[3]), A, &l);
         assert_eq!(grants.total(), 3);
         assert!(grants.find(0, &[1], &l).is_none());
         assert!(playing.is_some() && grants.find(0, &[0], &l).is_some());
@@ -300,8 +333,8 @@ mod tests {
     fn lower_limits_apply_at_once() {
         let (grants, l) = (Grants::default(), limits(100, 10));
         for i in 0..10u8 {
-            grants.insert(0, &[i], A, &l);
-            grants.insert(0, &[i, 0], B, &l);
+            grants.insert(0, &join(&[i]), A, &l);
+            grants.insert(0, &join(&[i, 0]), B, &l);
         }
         let playing = grants.find(0, &[0], &l);
         grants.shrink(&limits(100, 3));
@@ -315,16 +348,16 @@ mod tests {
         assert!(playing.is_some() && grants.find(0, &[0], &l).is_some());
         // A single join brings the table down as well.
         for i in 0..10u8 {
-            grants.insert(0, &[i], B, &l);
+            grants.insert(0, &join(&[i]), B, &l);
         }
-        grants.insert(0, b"last", A, &limits(4, 2));
+        grants.insert(0, &join(b"last"), A, &limits(4, 2));
         assert_eq!(grants.total(), 3);
     }
     #[test]
     fn routes_do_not_share_names() {
         let (grants, l) = (Grants::default(), limits(8, 8));
-        grants.insert(0, b"same", A, &l);
-        grants.insert(1, b"same", B, &l);
+        grants.insert(0, &join(b"same"), A, &l);
+        grants.insert(1, &join(b"same"), B, &l);
         for (route, owner) in [(0, Some(A)), (1, Some(B)), (2, None)] {
             let found = grants.find(route, b"same", &l).map(|t| t.owner());
             assert_eq!(found, owner);
@@ -333,10 +366,10 @@ mod tests {
     #[test]
     fn a_repeated_name_moves_to_the_new_owner() {
         let (grants, l) = (Grants::default(), limits(8, 1));
-        grants.insert(0, b"same", A, &l);
+        grants.insert(0, &join(b"same"), A, &l);
         let playing = grants.find(0, b"same", &l);
-        grants.insert(0, b"same", B, &l);
-        grants.insert(0, b"next", A, &l);
+        grants.insert(0, &join(b"same"), B, &l);
+        grants.insert(0, &join(b"next"), A, &l);
         assert_eq!(playing.map(|t| t.owner()), Some(A));
         for name in [&b"same"[..], b"next"] {
             assert!(grants.find(0, name, &l).is_some());

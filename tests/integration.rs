@@ -5,6 +5,7 @@ use mc_proxy::{
     geoip::Lookup,
     App,
 };
+use ring::hmac;
 use std::{
     fs,
     net::{Ipv4Addr, SocketAddr},
@@ -1058,6 +1059,16 @@ fn check(name: &str) -> Vec<u8> {
     v[3] = (v.len() - 20) as u8;
     v
 }
+const PASSWORD: &str = "0123456789abcdefghijkl";
+/// The answer of a player to a check of the backend.
+fn signed(check: &[u8]) -> Vec<u8> {
+    let mut data = [&[1, 1, 0, 24], &check[4..20]].concat();
+    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, PASSWORD.as_bytes());
+    let mac = hmac::sign(&key, &data);
+    data.extend([0, 8, 0, 20]);
+    data.extend(mac.as_ref());
+    data
+}
 /// The answer of a backend that could verify the check.
 fn success(check: &[u8]) -> Vec<u8> {
     [&[1, 1, 0, 0], &check[4..20]].concat()
@@ -1071,7 +1082,7 @@ fn answer(status: &str, body: &str) -> Vec<u8> {
     format!("HTTP/1.1 {status}\r\ncontent-length: {size}\r\n\r\n{body}").into()
 }
 fn sdp(ufrag: &str) -> String {
-    format!("v=0\r\nm=application 9\r\na=ice-ufrag:{ufrag}\r\na=ice-pwd:secret\r\n")
+    format!("v=0\r\nm=application 9\r\na=ice-ufrag:{ufrag}\r\na=ice-pwd:{PASSWORD}\r\n")
 }
 /// A proxy whose Bedrock UDP route requires signaling, with a mock Geyser on both planes.
 struct Gate {
@@ -1716,5 +1727,112 @@ async fn a_reload_can_only_shorten_the_resume_window() -> Result<()> {
         assert!(g.arrives(&late, &check("late:late")).await?.is_none());
     }
     assert!(g.arrives(&player, &[22]).await?.is_some());
+    g.s.close().await
+}
+
+/// Whether the datagram from the backend reaches the client.
+async fn reaches(g: &Gate, relay: SocketAddr, data: &[u8], to: &UdpSocket) -> Result<bool> {
+    g.udp.send_to(data, relay).await?;
+    let mut buf = [0; 256];
+    let got = timeout(QUIET, to.recv(&mut buf)).await;
+    Ok(got.is_ok_and(|n| n.is_ok_and(|n| &buf[..n] == data)))
+}
+/// A player in game whose first address has been silent for a while and who sends from a
+/// second one. Returns both with their sockets at the backend.
+async fn readdressed(g: &Gate) -> Result<[(UdpSocket, SocketAddr); 2]> {
+    g.join("127.0.0.1", "serv", "clie").await?;
+    let (old, new) = (g.sender("127.0.0.1").await?, g.sender("127.0.0.2").await?);
+    let first = g.arrives(&old, &check("serv:clie")).await?;
+    let first = first.ok_or_else(|| anyhow::anyhow!("no session"))?;
+    assert!(reaches(g, first, &[23], &old).await?);
+    // The backend does not notice at once.
+    for _ in 0..3 {
+        sleep(Duration::from_millis(350)).await;
+        assert!(reaches(g, first, &[23], &old).await?);
+    }
+    let second = g.arrives(&new, &check("serv:clie")).await?;
+    let second = second.ok_or_else(|| anyhow::anyhow!("no second session"))?;
+    assert_ne!(first, second);
+    Ok([(old, first), (new, second)])
+}
+#[tokio::test]
+async fn a_player_in_game_keeps_the_backend_socket_on_a_new_address() -> Result<()> {
+    let g = Gate::run(&format!("{STRICT}\nudp_session_timeout_secs=1")).await?;
+    let [(old, first), (new, second)] = readdressed(&g).await?;
+    // The backend goes on using the first session, which still leads to the old address.
+    assert!(reaches(&g, first, &[23], &old).await?);
+    let request = check("clie:serv");
+    assert!(reaches(&g, second, &request, &new).await?);
+    let proof = signed(&request);
+    new.send(&proof).await?;
+    // From here on the backend sees the player at the old address and port.
+    let mut buf = [0; 256];
+    let (n, relay) = timeout(WAIT, g.udp.recv_from(&mut buf)).await??;
+    assert_eq!((relay, &buf[28..n]), (first, &proof[..]));
+    assert_eq!(&buf[16..20], &[127, 0, 0, 1]);
+    assert_eq!(&buf[24..26], &old.local_addr()?.port().to_be_bytes());
+    assert!(reaches(&g, first, &[23], &new).await?);
+    // The old address may still work, so it has the other session.
+    assert!(reaches(&g, second, &[24], &old).await?);
+    old.send(&[25]).await?;
+    assert_eq!(timeout(WAIT, g.udp.recv_from(&mut buf)).await??.1, second);
+    // Once that one has ended, a copied check cannot take the game back to the old address.
+    for _ in 0..5 {
+        sleep(QUIET).await;
+        assert!(reaches(&g, first, &[23], &new).await?);
+        sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(g.sessions().await?, 1);
+    assert!(g.arrives(&old, &check("serv:clie")).await?.is_none());
+    assert!(reaches(&g, first, &[23], &new).await?);
+    // It can be used again after the game.
+    sleep(Duration::from_millis(1100)).await;
+    assert_eq!(g.sessions().await?, 0);
+    assert!(g.arrives(&old, &check("serv:clie")).await?.is_some());
+    g.s.close().await
+}
+#[tokio::test]
+async fn a_player_stays_put_without_proof_of_the_new_address() -> Result<()> {
+    let g = Gate::run(STRICT).await?;
+    let [(old, first), (new, second)] = readdressed(&g).await?;
+    // Someone with a copied check sees the request but cannot sign the answer.
+    let request = check("clie:serv");
+    assert!(reaches(&g, second, &request, &new).await?);
+    let mut forged = signed(&request);
+    forged[40] ^= 1;
+    for bad in [forged, success(&request)] {
+        assert!(g.arrives(&new, &bad).await?.is_some());
+        assert!(reaches(&g, first, &[23], &old).await?);
+    }
+    // A player can sign, but knows the request only where it went.
+    let other = g.sender("127.0.0.3").await?;
+    assert!(g.arrives(&other, &check("serv:clie")).await?.is_some());
+    assert!(g.arrives(&other, &signed(&request)).await?.is_some());
+    assert!(reaches(&g, first, &[23], &old).await?);
+    // Nor does an unproven address borrow a check.
+    let mut request = request;
+    request[19] ^= 1;
+    assert!(reaches(&g, first, &request, &old).await?);
+    g.s.close().await
+}
+#[tokio::test]
+async fn a_player_cannot_move_to_a_blocked_address() -> Result<()> {
+    let g = Gate::run(STRICT).await?;
+    let raw = fs::read_to_string(&g.s.path)?;
+    let [(old, first), (new, second)] = readdressed(&g).await?;
+    let request = check("clie:serv");
+    assert!(reaches(&g, second, &request, &new).await?);
+    fs::write(
+        &g.s.path,
+        format!("{raw}\n[geoip]\nasn_mode='blocklist'\nasns=[123]"),
+    )?;
+    g.s.app.reload().await?;
+    assert!(g.arrives(&new, &signed(&request)).await?.is_none());
+    assert!(!reaches(&g, first, &[23], &old).await?);
+    fs::write(&g.s.path, &raw)?;
+    g.s.app.reload().await?;
+    assert!(reaches(&g, first, &[23], &old).await?);
+    new.send(&signed(&request)).await?;
+    assert!(reaches(&g, first, &[23], &new).await?);
     g.s.close().await
 }

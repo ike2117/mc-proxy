@@ -3,7 +3,7 @@
 //! each request, relays one exchange at a time and records the ICE names of accepted joins.
 use crate::{
     config::Limits,
-    grants,
+    grants::Join,
     http::{self, Body, Decoder, Malformed, HEAD},
     proxy::{connect, deny, header, ms, Violation},
     App, RuntimeState,
@@ -368,13 +368,13 @@ async fn answer_head<R: AsyncRead + Unpin>(server: &mut Peer<R>) -> Result<Vec<u
 }
 /// Lets the UDP routes behind this signaling route recognize the player.
 fn record(app: &App, route: usize, ip: Ipv4Addr, offer: &[u8], answer: &[u8]) {
-    let Some(name) = grants::username(offer, answer) else {
+    let Some(join) = Join::new(offer, answer) else {
         app.metrics.drop_one("signaling_ufrag");
         tracing::warn!(%ip, "no ICE names in an accepted join");
         return;
     };
     let state = app.state.load();
-    app.grants.insert(route, &name, ip, &state.config.limits);
+    app.grants.insert(route, &join, ip, &state.config.limits);
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ Checked on 2026-12-31 against Geyser 2.13.0 build 1360 (`2dd8024`), CloudburstMC
 
 | Plan | Finding |
 | --- | --- |
-| Raise the NetherNet session timeout to 90–120 s | Wrong. libjuice sends a consent check every 4–6 s and drops a silent client after 30 s, so a live session is never idle for 30 s. When a client's relay port changes, libjuice moves the route at the next authenticated check. Play resumed after a proxy restart. A longer timeout only keeps dead sessions in the per-IP cap. There is no `session_timeout_secs`. |
+| Raise the NetherNet session timeout to 90–120 s | Wrong. libjuice sends a consent check every 4–6 s and drops a silent client after 30 s, so a live session is never idle for 30 s. When a client's relay port changes, libjuice moves the route at the next authenticated check, as long as the PPv2 address stays the same. Play resumed after a proxy restart. A longer timeout only keeps dead sessions in the per-IP cap. There is no `session_timeout_secs`. |
 | Existing UDP limits fit | Wrong. One player peaked at 254 upstream packets per second. Three players on one IP lost 922 of 4,962 packets at the default 200/s, and none at 1000/s. |
 | Per-IP session cap not mentioned | Every join uses a new client port. With the default cap of 4, the fifth join within 30 s failed. The sample config uses 16. |
 | Geyser protects its own signaling port | Partly. Geyser exempts listed proxies from its limit of 8 connections per address, so mc-proxy has to enforce one (`max_signaling_per_ip`). |
@@ -40,7 +40,7 @@ Checked on 2026-12-31 with the same versions and topology as Phase 1. Again, no 
 | 600 forged checks per second from 2,000 addresses, gate off | All 4,096 sessions in use. A new join failed. |
 | The same flood, gate on | No session opened. A player in game was unaffected and a new player joined. |
 | A real player's `USERNAME` replayed from 2,000 addresses | 16 sessions, all charged to that player's address. The player stayed in game. Another join from the same address failed. |
-| Client port and IP address changed in game | Play resumed. This holds only while the old port still reaches the client. See [Second Review](#second-review). |
+| Client port and IP address changed in game | Play resumed. At the time this held only while the old port still reached the client. See [Address Changes](#address-changes). |
 | Proxy restarted in game | Play resumed, with a pause of a few seconds. |
 | UDP route changed by a reload in game, twice | Play resumed both times. |
 | Proxy restarted with `signaling_resume_secs = 0` | The player was disconnected after about 27 seconds. |
@@ -88,7 +88,7 @@ The live test used the same versions and topology, with a new client built on th
 | The same under 900 forged checks per second from one address | All three players resumed. |
 | The same under 5,000 per second from 150 forged addresses | All 1,024 shared slots stayed in use. One of three players was disconnected and another paused for 23 seconds. |
 | Client port changed after the window, old port still reaching the client | The resumed player stayed in game. |
-| Client port changed, old port dead | The player was disconnected after about 25 seconds, with this version and the one before it, and without any restart. The new port was let in and Geyser answered its checks, but sent the game to the old port. |
+| Client port changed, old port dead | The player was disconnected after about 25 seconds, with this version and the one before it, and without any restart. The new port was let in and Geyser answered its checks, but sent the game to the old port. Fixed since, see [Address Changes](#address-changes). |
 
 A third review, by reading, found four smaller gaps. Each now has a regression test that fails without its fix.
 
@@ -100,6 +100,46 @@ A third review, by reading, found four smaller gaps. Each now has a regression t
 | A reload with a lower `signaling_resume_secs` left an open window as it was | The window closes at the earlier time. A reload never extends or reopens it, unless it changes the route. |
 
 **Why the window stays:** without it every proxy restart disconnects all Bedrock players. What an attacker gains from it is now limited to a quarter of the session table and to stopping other players from resuming. Setting `signaling_resume_secs = 0` removes both.
+
+### Address Changes
+
+Checked on 2026-12-31 with Geyser 2.13.0 build 1360 and Paper 26.4.1, with a client built on the libraries in the Geyser jar that logged in, moved and chatted. A simulated NAT changed the client's public port or address and dropped everything sent to the old one. No retail client was available.
+
+**Cause:** libjuice makes two decisions. `mux_proxy.c` maps each client address to a relay port, and that mapping does move. `agent.c` chooses which client address gets the game, and that does not move: among nominated pairs of equal priority the first one stays selected. When its consent runs out, the agent fails, even though a newer pair works. mc-proxy declared the new address in PPv2, so Geyser saw a second pair and stayed with the first. The same happens without a proxy.
+
+**Fix:** the session keeps its backend socket and its PPv2 address and moves to the new client address (`src/roam.rs`). [HANDOFF.md](HANDOFF.md) has the rules.
+
+| Live check | Result |
+| --- | --- |
+| Geyser without a proxy, client port changed | No game data from the change on. The client timed out after 23 seconds. |
+| The same through mc-proxy before the fix | The same, also after 23 seconds. |
+| Port or address changed up to three times in one game | The player stayed in game. Pauses of up to 6 seconds. |
+| A second path that had proved itself 15 seconds before the first one died | The player stayed in game. Longest pause 6 seconds. |
+| The player's own check replayed from three other addresses and from the abandoned one, before and after the change | No game data went to any of them. The player stayed in game. Longest pause 13 seconds, at 20 and at 160 copied checks per second. |
+| Forged datagrams from the abandoned address, two changes | The player stayed in game. Pauses of 6 to 18 seconds in three runs. |
+| The player's own check replayed from 15 ports | All 16 sessions of the player's address were in use. After a port change the player was disconnected. |
+| The same from one address that also passed Geyser's checks on to the player's socket and returned the answers | The game moved to that address after the port change, as encrypted data, and the player was disconnected. |
+| Proxy restarted, then the port changed | The player was disconnected. The proxy no longer has the password. |
+
+Most of the pause is the wait for the client's next check and for SCTP to send again, so a retail client may take a different time.
+
+**Considered and dropped:** moving on any verified check, because it can be a copy from a forged address. Declaring the old address on a new backend socket, because then Geyser moves the game on any verified check by itself. Asking only for an answer to a transaction ID without a signature, because someone who replays a check from their own address sees that ID.
+
+**Why `XOR-MAPPED-ADDRESS` is not checked:** the signed answer names the address that the player got the check from, which should be the proxy and not a go-between. A check of it would be neither complete nor safe for players:
+
+* The proxy does not know the right value. Behind port forwarding its own address differs from the public one. A player who switches from the LAN to mobile data sees a new one, and IPv6-only networks with NAT64 turn it into an IPv6 address. Comparing it with the value from before the change would refuse such players, whom this feature is for.
+* Someone on the network path can send the check with the proxy's address forged as its source, which also passes the player's NAT. The player's answer then has the right value and goes past them to the proxy, and they can copy it.
+
+A review of this change, by reading, led to these fixes. Each has a regression test that fails without it, except the first, which changes only the cost.
+
+| Problem | Result |
+| --- | --- |
+| Checking a signature copied up to 2 KiB to the heap and held the lock of the join | It hashes in pieces and without the lock. |
+| After a move, the abandoned address counted as just used | It keeps the time it was last used. |
+| A check lent just before a move delayed the next one to be lent | The turn starts over with a move. |
+| Forged datagrams from a dead address could get it every lent check | The address that has missed the fewest goes first. |
+| During a route change, a new session could trade places with an ending one | Ending sessions no longer take part. |
+| An empty datagram from the backend counted as game data | It does not. |
 
 ---
 

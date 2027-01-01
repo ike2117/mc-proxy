@@ -16,6 +16,7 @@ pub mod metrics;
 pub mod ppv2;
 pub mod proxy;
 pub mod ratelimit;
+mod roam;
 mod signaling;
 pub mod stun;
 pub mod udp_proxy;
