@@ -113,10 +113,11 @@ The PROXY protocol tells the server the real address of each player. Both sides 
 | --- | --- | --- |
 | Paper | `proxies.proxy-protocol: true` in `config/paper-global.yml` | `true` |
 | Velocity | `haproxy-protocol = true` under `[advanced]` in `velocity.toml` | `true` |
-| Vanilla, plain Forge, plain NeoForge | none, they do not accept the header | `false` |
+| Fabric, Forge or NeoForge with a mod that accepts PROXY protocol v2 | set up the mod to trust the address that mc-proxy connects from, here `10.10.0.1` | `true` |
+| Vanilla, Forge or NeoForge without such a mod | none, they do not accept the header | `false` |
 
 * With Paper or Velocity set up like this, a direct connection without the header no longer works, not even from your LAN.
-* Vanilla, Forge and NeoForge see `10.10.0.1` as the address of every player. Do not use IP bans or per-IP limits there, and leave `prevent-proxy-connections=false` in `server.properties`.
+* Without the PROXY protocol, the server sees `10.10.0.1` as the address of every player. Do not use IP bans or per-IP limits there, and leave `prevent-proxy-connections=false` in `server.properties`.
 * If Velocity is in front of your servers, mc-proxy talks only to Velocity.
 * Leave `online-mode=true`. The proxy does not change the login.
 
@@ -212,7 +213,7 @@ metrics_addr = "127.0.0.1:9090"
 
 [routes."mc.example.com"]
 target = "10.10.0.2:25566"
-proxy_protocol = true # false for vanilla, Forge and NeoForge
+proxy_protocol = true # false if the backend does not accept it, see step 4
 ```
 
 Otherwise edit the supplied file:

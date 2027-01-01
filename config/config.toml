@@ -81,6 +81,7 @@ signaling_resume_secs = 30
 
 # proxy_protocol must match the backend. A mismatch breaks every join.
 #   true:  Paper with proxies.proxy-protocol: true, or Velocity with haproxy-protocol = true
+#   true:  also Fabric, Forge or NeoForge with a mod that accepts PROXY protocol v2
 #   false: vanilla, plain Forge and plain NeoForge, which do not accept the header.
 #          These servers see the proxy's IP for every player.
 # allowed_protocol_range = [MIN, MAX] is optional and can be added to default_backend and to
@@ -96,7 +97,7 @@ proxy_protocol = true
 target = "10.10.0.2:25566"
 proxy_protocol = true
 
-[routes."modded.example.com"] # Plain Forge or NeoForge
+[routes."modded.example.com"] # Forge or NeoForge without such a mod
 target = "10.10.0.3:25567"
 proxy_protocol = false
 

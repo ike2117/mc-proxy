@@ -52,7 +52,7 @@ In the file, top-level options must come before the first `[section]`.
 | Option | Type | Default | Sample | Meaning, and when to change it |
 | --- | --- | --- | --- | --- |
 | `target` | address | required | `"10.10.0.2:25566"` | The Java server. |
-| `proxy_protocol` | boolean | `false` | `true`, and `false` on the Forge route | Send the player's address in a PROXY protocol v2 header. Must [match the backend](DEPLOYMENT.md#java), or nobody can join. |
+| `proxy_protocol` | boolean | `false` | `true`, and `false` on the Forge route | Send the player's address in a PROXY protocol v2 header. Must [match the backend](DEPLOYMENT.md#java), or nobody can join. Forge and NeoForge accept the header only with a mod for it. |
 | `allowed_protocol_range` | `[MIN, MAX]` | none | not set | Accept only these Java protocol versions, both ends included. These are not game versions. Everyone else is **banned**, including players who have just updated the game and everyone who shares their address. Leave it out unless you need it, and raise `MAX` together with the server. |
 
 ```toml
