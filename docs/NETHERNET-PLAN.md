@@ -197,7 +197,7 @@ Walking through the other orders of moving, leaving and joining found two more g
 
 * Each address that the proxy declares to Geyser has exactly one session and one backend socket.
 * When Geyser accepts a new join with a signed answer, the join takes over the session in place. The socket and the declared address stay. Grant, name, accounting and the state for address changes are replaced.
-* The grant is checked again at that moment, in the same step that takes over the place in the table and in the caps. If any of this fails, the old session stays as it is.
+* The grant is checked again at that moment, in the same step that takes over the place in the table and in the caps. If any of this fails, the old session keeps its grant and accounting (since the [Sixth Review](#sixth-review), it still goes to where the new join is).
 * A packet from an address that another session still declares is handled through that session.
 
 What may trigger a takeover has not changed: only an answer signed with the password of another join. Forged or repeated checks still cannot end or move the session of a player in game.
@@ -225,6 +225,35 @@ In all of these, the test setup repeated an unanswered check of a new connection
 * A player who crashes, joins again from another address and within seconds moves to an address that the crashed connection still holds in Geyser can be disconnected, because Geyser then ends the new connection. The proxy cannot prevent this.
 * A join whose grant is gone when Geyser accepts it plays on the old session, with the old grant and accounting, and cannot follow a change of address.
 * The limit of four remembered joins per session from [Forged Joins](#forged-joins) remains.
+
+### Sixth Review
+
+Four findings. All are true. Each fix has a regression test that fails on the version before, except the last one, which changes only tests.
+
+| Finding | Result |
+| --- | --- |
+| A player who moved from A to B, joins again from A, and whose grant is gone when Geyser accepts the join, is locked out | True. The session kept its grant, as intended, but also its path. The answer and the game went to B, and everything from A was dropped. Now the session goes to where the new join is, with the old grant. |
+| On a wildcard listener, one client address gets a backend socket for each local address it sends to | True. libjuice reads only the source from the PPv2 header (`read_header` in `mux_proxy.c`) and keeps one socket per client, the latest that brought a verified check. So a copy of the player's check to another local address took the game there. Sessions on ICE routes with PPv2 are now found by the client's address and port alone. The RakNet side of Geyser goes by the proxy's socket, so those routes did not have the problem and did not change. |
+| After a reload that swaps the names of two signaling listeners, a session mixes joins of both | True. A join of the earlier listener could take over the session, and the debug assertion could fail. The index of the listener is now part of the UDP route, so the swap ends the sessions like any other change to the route. This also removes the search by name for every check. |
+| Two unbounded loops in `tests/roaming.rs` | True. Both have a limit now and fail with a message. |
+
+Running the journeys with grants that expire during the rejoin found one more case of the first finding, without any forged packet: the new join's checks went through a second session, that one ended, and the session that declares the address then refused the join as expired. It now accepts checks of expired joins that the grant table still has. They can use that session but not open one.
+
+Checked live on 2026-12-31 with Paper 26.4.1 build 94, Geyser 2.13.0 build 1360, a new client built on the libraries in the Geyser jar, which logged in and chatted, and the release binaries for amd64. `udp_session_timeout_secs` was 8 and `signaling_resume_secs` 0. The times are until the player's own chat message came back. As before, the test setup repeated unanswered checks every 0.4 seconds.
+
+| Live check | Before | After |
+| --- | --- | --- |
+| Moved, 10 seconds there, crashed, joined again from the first address, grant expired meanwhile (`signaling_grant_ttl_secs = 5`) | Could not join within 38 seconds | 24.5, 24.5 and 25.7 seconds in three runs, which is Geyser's own timeout. Stayed in game |
+| Every check of the player copied to a second local address for 8 seconds | 17 to 28 packets of the game came from the wrong local address, pauses of 3.2 to 6.9 seconds in three runs | None, no pause in four runs |
+| Then crashed and joined again through the second local address | 22.9 and 23.5 seconds | 24.7 to 24.8 seconds in three runs |
+| Moved, crashed, joined again from the new address, moved back | 24.1 and 7.1 seconds | 24.1 and 7.1 seconds |
+| Moved, 10 seconds there, back, moved, left, joined again at once from there, moved back | Worked. Joined after 2.1 seconds | The same |
+
+**Limits:**
+
+* If a join without a grant of its own sends from the old and the new address at once, the session stays where it is. So someone who copies the checks of a player who rejoined from the first address can still lock them out in this case. This was so before.
+* If the grant of a new join expires and the only session that carries its checks ends before Geyser accepts it, the player has to signal again. With the default values, grants last longer than Geyser takes.
+* A player cannot go on with a game through another local address of the proxy, only with a new join. The answer from Geyser names one address, so clients have no reason to. But a forged check to another local address that arrives before the player's first one holds the player's address and port until that session times out. This needs the names of the join and the port in advance. On a route without `require_signaling`, any well-formed check is enough.
 
 ---
 

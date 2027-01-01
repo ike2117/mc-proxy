@@ -94,6 +94,10 @@ impl Candidate {
         debug_assert!(self.0.route == other.0.route);
         self.0.name == other.0.name
     }
+    /// The full username of the join.
+    pub(crate) fn name(&self) -> &[u8] {
+        &self.0.name
+    }
 }
 /// Holds every grant twice: by route and name for a lookup, and by owner for the limits.
 #[derive(Default)]
@@ -220,12 +224,13 @@ impl Grants {
         let valid = grant.valid(Instant::now());
         valid.then(|| Ticket::new(grant.clone(), ttl(l)))
     }
-    /// Returns a valid join whose answers can be recognized. Does not allocate either.
+    /// Returns a join whose answers can be recognized. It may have expired, because the backend
+    /// can take longer than that to accept it where an earlier connection was. Then it can only
+    /// use a session that there is, see redeem(). Does not allocate either.
     pub(crate) fn candidate(&self, route: usize, name: &[u8]) -> Option<Candidate> {
         let table = self.0.lock();
         let grant = table.get(route, name)?;
-        let usable = grant.signer.is_some() && grant.valid(Instant::now());
-        usable.then(|| Candidate(grant.clone()))
+        grant.signer.is_some().then(|| Candidate(grant.clone()))
     }
     /// Lets the join open a session if it still may. It may have expired or made room for
     /// another one since its check.

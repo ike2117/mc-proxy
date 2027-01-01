@@ -115,12 +115,16 @@ impl Gate {
             let firewall = Arc::new(MemoryBlocklist::default());
             let app = App::start(dir.path().join("test.toml"), firewall).await?;
             let job = tokio::spawn(app.clone().serve());
-            while !job.is_finished() {
+            for _ in 0..1000 {
                 if dir.path().join("admin.sock").exists() {
                     return Ok((app, job));
                 }
+                if job.is_finished() {
+                    break;
+                }
                 sleep(Duration::from_millis(5)).await;
             }
+            ensure!(job.is_finished(), "the proxy hangs at the start");
             sleep(Duration::from_millis(25)).await;
         }
         anyhow::bail!("the proxy does not start")
@@ -365,7 +369,11 @@ impl World {
         }
         // Nothing that came to the other addresses gets there.
         for (i, place) in self.places.iter().enumerate() {
-            while i != self.at && place.try_recv(&mut down).is_ok() {}
+            // More than a receive buffer can hold.
+            let mut left = 0..10_000;
+            while i != self.at && place.try_recv(&mut down).is_ok() {
+                ensure!(left.next().is_some(), "address {i} never falls silent");
+            }
         }
         Ok(())
     }
@@ -401,6 +409,8 @@ enum Event {
     Nothing,
     // The route stays as it is, so the game goes on.
     Reload,
+    // Likewise, but from now on a grant expires before Geyser has noticed that the player left.
+    ShortGrants,
     // These end the sessions. A player who has moved cannot resume, but can join again.
     RouteChange,
     Restart,
@@ -437,16 +447,25 @@ async fn journey(t: Trip) -> Result<()> {
             w.g.reconfigure("[limits]", "[limits]\nsignaling_burst=40")
                 .await?
         }
+        Event::ShortGrants => {
+            w.g.reconfigure("[limits]", "[limits]\nsignaling_grant_ttl_secs=1")
+                .await?
+        }
         Event::RouteChange => w.g.reconfigure("name='media'", "name='other'").await?,
         Event::Restart => w.g.restart().await?,
     }
     let resumes = w.plays(Duration::from_millis(1500)).await?;
-    let stayed = t.path.len() == 1 || matches!(t.event, Event::Nothing | Event::Reload);
+    let ended = matches!(t.event, Event::RouteChange | Event::Restart);
+    let stayed = t.path.len() == 1 || !ended;
     ensure!(resumes || !stayed, "after the event");
     w.join(t.back, t.clean).await?;
     let wait = if t.clean { Duration::ZERO } else { CONSENT };
     let plays = w.plays(wait + Duration::from_millis(1500)).await?;
     ensure!(plays, "join again at {}", t.back);
+    if t.event == Event::ShortGrants && !t.clean {
+        // Without a grant of its own, the join cannot follow another move.
+        return w.g.stop().await;
+    }
     w.alone().await?;
     for at in [t.back + 1, t.back + 2, t.back].map(|at| at % 3) {
         w.at = at;
@@ -508,4 +527,12 @@ async fn a_player_can_join_again_after_a_route_change() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_player_can_join_again_after_a_restart() -> Result<()> {
     journeys(false, false, 4, Event::Restart).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_player_can_join_again_although_the_grant_expires_meanwhile() -> Result<()> {
+    journeys(true, false, 2, Event::ShortGrants).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nor_do_open_sessions_of_the_earlier_join_keep_them_out() -> Result<()> {
+    journeys(false, false, 10, Event::ShortGrants).await
 }

@@ -30,6 +30,10 @@ impl Lookup for Mock {
         (Some("US"), Some(123))
     }
 }
+fn in_use(e: &anyhow::Error) -> bool {
+    let e = e.downcast_ref::<std::io::Error>();
+    e.is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+}
 struct Server {
     app: Arc<App>,
     fw: Arc<MemoryBlocklist>,
@@ -46,12 +50,7 @@ impl Server {
         // between releasing the reservation and the proxy binding its listener.
         for _ in 0..4 {
             match Self::start(extra).await {
-                Err(e)
-                    if e.downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) =>
-                {
-                    continue
-                }
+                Err(e) if in_use(&e) => continue,
                 result => return result,
             }
         }
@@ -771,11 +770,18 @@ async fn wildcard_udp_secondary_address() -> Result<()> {
             .is_err()
     );
     let other = SocketAddr::from(([127, 0, 0, 2], addr.port()));
+    let raw = fs::read_to_string(&s.path)?;
+    fs::write(&s.path, raw.replace("per_ip=1", "per_ip=2"))?;
+    s.app.reload().await?;
+    let mut buf = [0; 128];
+    c.send(&OPEN).await?;
+    let (_, first) = timeout(WAIT, b.recv_from(&mut buf)).await??;
     c.connect(other).await?;
     c.send(&OPEN).await?;
-    let mut buf = [0; 128];
     let (_, peer) = timeout(WAIT, b.recv_from(&mut buf)).await??;
     assert_eq!(&buf[20..24], &[127, 0, 0, 2]);
+    // The RakNet side of Geyser tells clients apart by the socket of the proxy.
+    assert_ne!(first, peer);
     b.send_to(b"pong", peer).await?;
     let (n, from) = timeout(WAIT, c.recv_from(&mut buf)).await??;
     assert_eq!((n, from), (4, other));
@@ -1104,8 +1110,22 @@ struct Gate {
 }
 impl Gate {
     async fn run(limits: &str) -> Result<Self> {
+        Self::listen("127.0.0.1", limits).await
+    }
+    /// Receives media on the given local address, or on all of them.
+    async fn listen(ip: &str, limits: &str) -> Result<Self> {
+        // Server::run() cannot replace the ports that are chosen here.
+        for _ in 0..4 {
+            match Self::start(ip, limits).await {
+                Err(e) if in_use(&e) => continue,
+                result => return result,
+            }
+        }
+        Self::start(ip, limits).await
+    }
+    async fn start(ip: &str, limits: &str) -> Result<Self> {
         let udp = UdpSocket::bind(LOCAL).await?;
-        let media = UdpSocket::bind(LOCAL).await?.local_addr()?;
+        let media = UdpSocket::bind((ip, 0)).await?.local_addr()?;
         let (s, signaling, tcp) = signaling(&format!(
             "[limits]\n{limits}\n[[udp_routes]]\nname='media'\nlisten_addr='{media}'\ntarget='{}'\nproxy_protocol=true\nproxy_protocol_per_packet=true\nrequire_active_tcp=false\nvalidate_stun=true\nrequire_signaling='bedrock'",
             udp.local_addr()?
@@ -2039,5 +2059,200 @@ async fn a_new_join_takes_over_the_address_that_the_game_started_from() -> Resul
     assert_eq!(passes(&g, &old, &[23]).await?, Some(first));
     // The address that the earlier game was at is free.
     assert!(g.arrives(&new, &check("next:clie")).await?.is_some());
+    g.s.close().await
+}
+
+/// Plays on at the second address until only the session of the game is left.
+async fn settled(g: &Gate) -> Result<[(UdpSocket, SocketAddr); 2]> {
+    let [(old, first), (new, second)] = moved(g).await?;
+    for _ in 0..8 {
+        sleep(Duration::from_millis(200)).await;
+        assert!(reaches(g, first, &[23], &new).await?);
+    }
+    assert_eq!(g.sessions().await?, 1);
+    Ok([(old, first), (new, second)])
+}
+/// The backend accepts a new join at the address that the game started from, and the join
+/// cannot have a session of its own anymore.
+async fn refused_after_a_move(limits: &str, pause: u64, copied: bool) -> Result<()> {
+    let g = Gate::run(&format!("{STRICT}\nudp_session_timeout_secs=1\n{limits}")).await?;
+    let [(old, first), (new, _)] = settled(&g).await?;
+    g.join("127.0.0.2", "next", "clie").await?;
+    let again = check("next:clie");
+    let (player, other) = if copied { (&new, &old) } else { (&old, &new) };
+    assert_eq!(passes(&g, player, &again).await?, Some(first));
+    // It is too old, or it has to make room for another one, or that one has the last place.
+    // The backend still plays to the last address that it knows to work.
+    for _ in 0..=pause / 200 {
+        sleep(Duration::from_millis(200)).await;
+        assert!(reaches(&g, first, &[23], &new).await?);
+    }
+    g.join("127.0.0.2", "more", "clie").await?;
+    let mut others = Vec::new();
+    for ip in ["127.0.0.7", "127.0.0.8"] {
+        let u = g.sender(ip).await?;
+        assert!(g.arrives(&u, &check("more:clie")).await?.is_some());
+        others.push(u);
+    }
+    // The client repeats its check until the backend answers, and someone may copy it.
+    assert_eq!(passes(&g, player, &again).await?, Some(first));
+    if copied {
+        assert_eq!(passes(&g, other, &again).await?, Some(first));
+    }
+    let accepted = signed_with(&again, &backend_password("next"));
+    for _ in 0..2 {
+        assert!(reaches(&g, first, &accepted, player).await?);
+        assert!(reaches(&g, first, &[23], player).await?);
+        // The checks of the backend as well.
+        assert!(reaches(&g, first, &check("clie:next"), player).await?);
+        for data in [&again[..], &[23]] {
+            assert_eq!(passes(&g, player, data).await?, Some(first));
+        }
+    }
+    g.s.close().await
+}
+const REFUSALS: [(&str, u64); 3] = [
+    ("signaling_grant_ttl_secs=1", 1100),
+    ("max_signaling_grants_per_ip=1", 0),
+    ("max_udp_sessions_per_ip=2", 0),
+];
+#[tokio::test]
+async fn a_refused_join_plays_on_from_the_address_that_the_game_started_from() -> Result<()> {
+    let [a, b, c] = REFUSALS.map(|(limits, pause)| refused_after_a_move(limits, pause, false));
+    tokio::try_join!(a, b, c).map(|_| ())
+}
+/// Otherwise a copy could take the only session from a player who cannot open another one.
+#[tokio::test]
+async fn copied_checks_of_a_refused_join_do_not_move_the_session() -> Result<()> {
+    let [a, b, c] = REFUSALS.map(|(limits, pause)| refused_after_a_move(limits, pause, true));
+    tokio::try_join!(a, b, c).map(|_| ())
+}
+
+/// Its first checks may have gone through a session that has ended since.
+#[tokio::test]
+async fn a_join_that_has_expired_can_still_use_a_session_that_there_is() -> Result<()> {
+    let limits = "udp_session_timeout_secs=1\nsignaling_grant_ttl_secs=1";
+    let g = Gate::run(&format!("{STRICT}\n{limits}")).await?;
+    let [(old, first), (new, _)] = settled(&g).await?;
+    g.join("127.0.0.2", "next", "clie").await?;
+    for _ in 0..6 {
+        sleep(Duration::from_millis(200)).await;
+        assert!(reaches(&g, first, &[23], &new).await?);
+    }
+    // It cannot open one.
+    let again = check("next:clie");
+    let other = g.sender("127.0.0.3").await?;
+    assert!(g.arrives(&other, &again).await?.is_none());
+    assert_eq!(passes(&g, &old, &again).await?, Some(first));
+    assert!(reaches(&g, first, &[23], &new).await?);
+    let accepted = signed_with(&again, &backend_password("next"));
+    for data in [&accepted[..], &[23]] {
+        assert!(reaches(&g, first, data, &old).await?);
+    }
+    assert!(g.arrives(&other, &again).await?.is_none());
+    g.s.close().await
+}
+
+/// Sends to the given local address of the proxy. Returns its socket if the datagram arrives.
+async fn passes_to(g: &Gate, from: &UdpSocket, ip: u8, data: &[u8]) -> Result<Option<SocketAddr>> {
+    let to = SocketAddr::from(([127, 0, 0, ip], g.media.port()));
+    from.send_to(data, to).await?;
+    let mut buf = [0; 256];
+    let got = timeout(QUIET, g.udp.recv_from(&mut buf)).await;
+    let Ok(got) = got else { return Ok(None) };
+    let (n, relay) = got?;
+    assert_eq!(&buf[24..26], &from.local_addr()?.port().to_be_bytes());
+    assert_eq!(&buf[28..n], data);
+    Ok(Some(relay))
+}
+/// Returns the local address of the proxy that a datagram of the backend reaches the client from.
+async fn source(g: &Gate, relay: SocketAddr, data: &[u8], to: &UdpSocket) -> Result<Option<u8>> {
+    g.udp.send_to(data, relay).await?;
+    let mut buf = [0; 256];
+    let got = timeout(QUIET, to.recv_from(&mut buf)).await;
+    let Ok(got) = got else { return Ok(None) };
+    let (n, from) = got?;
+    assert_eq!((&buf[..n], from.port()), (data, g.media.port()));
+    let SocketAddr::V4(from) = from else {
+        return Ok(None);
+    };
+    Ok(Some(from.ip().octets()[3]))
+}
+/// Geyser looks only at the client's address and port, and sends to the proxy's socket that
+/// brought the latest verified check from there.
+#[tokio::test]
+async fn one_client_address_has_one_backend_socket_for_all_local_addresses() -> Result<()> {
+    for refused in [false, true] {
+        let limits = format!("{STRICT}\nsignaling_grant_ttl_secs=1");
+        let g = Gate::listen("0.0.0.0", &limits).await?;
+        g.join("127.0.0.1", "serv", "clie").await?;
+        let player = UdpSocket::bind(LOCAL).await?;
+        let first = passes_to(&g, &player, 1, &check("serv:clie")).await?;
+        let relay = first.ok_or_else(|| anyhow::anyhow!("no session"))?;
+        assert_eq!(source(&g, relay, &[23], &player).await?, Some(1));
+        // Copies to another local address neither open a session nor move the game.
+        for copy in [&check("serv:clie")[..], &[23], &check("none:clie")] {
+            assert_eq!(passes_to(&g, &player, 2, copy).await?, None);
+            assert_eq!(source(&g, relay, &[23], &player).await?, Some(1));
+        }
+        assert_eq!(g.sessions().await?, 1);
+        // A new join gets to the backend, and until that accepts it, nothing changes.
+        g.join("127.0.0.1", "next", "clie").await?;
+        let again = check("next:clie");
+        assert_eq!(passes_to(&g, &player, 2, &again).await?, first);
+        assert_eq!(source(&g, relay, &[23], &player).await?, Some(1));
+        if refused {
+            sleep(Duration::from_millis(1100)).await;
+        }
+        let accepted = signed_with(&again, &backend_password("next"));
+        for data in [&accepted[..], &[23], &check("clie:next")] {
+            assert_eq!(source(&g, relay, data, &player).await?, Some(2));
+        }
+        assert_eq!(passes_to(&g, &player, 2, &again).await?, first);
+        assert_eq!(passes_to(&g, &player, 1, &[23]).await?, None);
+        assert_eq!(g.sessions().await?, 1);
+        g.s.close().await?;
+    }
+    Ok(())
+}
+/// Two signaling listeners trade names, so the UDP route takes the joins of the other one.
+#[tokio::test]
+async fn a_reload_that_swaps_signaling_names_ends_the_sessions() -> Result<()> {
+    let addr = TcpListener::bind(LOCAL).await?.local_addr()?;
+    let backend = TcpListener::bind(LOCAL).await?;
+    let g = Gate::run(&format!(
+        "{STRICT}\n[[signaling_routes]]\nname='other'\nlisten_addr='{addr}'\ntarget='{}'\nproxy_protocol=true",
+        backend.local_addr()?
+    ))
+    .await?;
+    g.join("127.0.0.1", "serv", "clie").await?;
+    g.join("127.0.0.1", "next", "clie").await?;
+    let player = g.sender("127.0.0.1").await?;
+    let first = g.arrives(&player, &check("serv:clie")).await?;
+    let relay = first.ok_or_else(|| anyhow::anyhow!("no session"))?;
+    let again = check("next:clie");
+    assert_eq!(g.arrives(&player, &again).await?, first);
+    for (from, to) in [
+        ("'other'", "'x'"),
+        ("name='bedrock'", "name='other'"),
+        ("'x'", "'bedrock'"),
+    ] {
+        let raw = fs::read_to_string(&g.s.path)?;
+        assert!(raw.contains(from));
+        fs::write(&g.s.path, raw.replace(from, to))?;
+    }
+    g.s.app.reload().await?;
+    // The earlier join came from a listener that this route no longer takes joins from.
+    let accepted = signed_with(&again, &backend_password("next"));
+    assert!(!reaches(&g, relay, &accepted, &player).await?);
+    assert!(g.arrives(&player, &again).await?.is_none());
+    assert_eq!(g.sessions().await?, 0);
+    let g = Gate {
+        signaling: addr,
+        tcp: backend,
+        ..g
+    };
+    g.join("127.0.0.1", "last", "clie").await?;
+    assert!(g.arrives(&player, &check("last:clie")).await?.is_some());
     g.s.close().await
 }

@@ -68,6 +68,10 @@ pub struct Udp {
     pub validate_stun: bool,
     /// Name of the signaling route that must have seen the join behind a new session.
     pub require_signaling: Option<String>,
+    /// Its index. Part of the route, so that a reload that gives the name to another listener
+    /// changes the route.
+    #[serde(skip)]
+    pub(crate) signaling: Option<usize>,
 }
 /// NetherNet HTTP signaling over TCP.
 #[derive(Deserialize, Clone)]
@@ -117,7 +121,15 @@ impl Config {
         }
         c.validate_signaling()?;
         c.validate_udp()?;
+        c.resolve_signaling();
         Ok(c)
+    }
+    fn resolve_signaling(&mut self) {
+        for u in &mut self.udp_routes {
+            let named = |r: &Signaling| Some(&r.name) == u.require_signaling.as_ref();
+            u.signaling = self.signaling_routes.iter().position(named);
+            debug_assert!(u.signaling.is_some() == u.require_signaling.is_some());
+        }
     }
     /// Every TCP address that players connect to.
     pub fn tcp_listeners(&self) -> impl Iterator<Item = SocketAddrV4> + '_ {
