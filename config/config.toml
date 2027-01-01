@@ -1,3 +1,4 @@
+# Every option is explained in docs/CONFIGURATION.md.
 listen_addr = "0.0.0.0:25565"
 admin_socket = "/run/mc-proxy/mc-proxy.sock"
 dry_run = false
@@ -75,7 +76,7 @@ max_signaling_grants = 4096
 max_signaling_grants_per_ip = 16
 # After a proxy restart, players already in game may resume for this long. 0 disables it.
 # Resumed players do not count against the per-IP limits, but together they can use only a
-# quarter of max_udp_sessions. See "The signaling gate" in README.md.
+# quarter of max_udp_sessions. See "Bedrock sessions" in docs/OPERATIONS.md.
 signaling_resume_secs = 30
 
 # proxy_protocol must match the backend. A mismatch breaks every join.
@@ -101,7 +102,7 @@ proxy_protocol = false
 
 # Bedrock through Geyser over NetherNet needs both routes below: TCP for signaling and
 # UDP for the game. Geyser must list this proxy and advertise its public address, or no
-# Bedrock player can join. See "Bedrock through Geyser" in README.md.
+# Bedrock player can join. See "Bedrock through Geyser" in docs/DEPLOYMENT.md.
 
 [[signaling_routes]]
 name = "bedrock-signaling"

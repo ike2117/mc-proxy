@@ -1,5 +1,7 @@
 # NETHERNET-PLAN.md — NetherNet Support Design for `mc-proxy`
 
+> **Developer background.** This is the design and test history of Bedrock support over NetherNet. You do not need it to run the proxy. See the [Geyser setup](DEPLOYMENT.md#bedrock-through-geyser), the [options](CONFIGURATION.md#bedrock-and-other-udp) and [Bedrock sessions](OPERATIONS.md#bedrock-sessions) for that.
+
 > **Status:** Phase 1 and the ICE-name gate from Phase 2 are implemented for `builtin` signaling without a TLS certificate. Phases 3 and 4 are not started. Where the text below differs from [Phase 1 Results](#phase-1-results) or [Phase 2 Results](#phase-2-results), the results apply.
 > **Target Repository:** `mc-proxy` (Rust/`tokio` IPv4 stealth L4/L7 reverse proxy, branch `t3/review-handoff`).
 > **Engineering Constraints:** Preserve [docs/HANDOFF.md](HANDOFF.md) Power of 10 rules (no `unsafe`, no recursion, fixed stack buffers on the hot path, bounded maps, ≤60-line functions, zero-warning `clippy`, static `musl` distroless `FROM scratch` image with no OpenSSL).
@@ -30,7 +32,7 @@ Checked on 2026-12-31 against Geyser 2.13.0 build 1360 (`2dd8024`), CloudburstMC
 
 Checked on 2026-12-31 with the same versions and topology as Phase 1. Again, no retail client was available.
 
-**Built:** `require_signaling` on a UDP route, which matches the STUN `USERNAME` against joins the backend has answered (`src/grants.rs`), and a relay that frames every HTTP message (`src/http.rs`). README.md describes the behavior and limits.
+**Built:** `require_signaling` on a UDP route, which matches the STUN `USERNAME` against joins the backend has answered (`src/grants.rs`), and a relay that frames every HTTP message (`src/http.rs`). [OPERATIONS.md](OPERATIONS.md#bedrock-sessions) describes the behavior and limits.
 
 **Not built:** the IP-based gate, SNI parsing, stricter `Host` checks and filtering inside open sessions.
 
@@ -177,7 +179,7 @@ Checked on 2026-12-31 with the same versions and client, before and after the ch
 | The same without forged checks | Resumed after 6 seconds | Resumed after 3 seconds |
 | Address changed twice | Resumed after 6 and 3 seconds | Resumed after 6 and 3 seconds |
 
-**What an attacker would still need:** to end a session this way, an answer with the other join's signature has to arrive from the backend's address at the port that the proxy uses for this session. Replayed checks, forged client addresses and passwords read from the plain HTTP signaling do not produce one. It takes either control of the path between the proxy and the backend, or a player whose connection Geyser has already dropped. The other attacks in [README.md](../README.md#what-an-attacker-can-still-do) remain. Among them, someone who has read the join's password can take over the game once the player's address falls silent or leaves a check unanswered.
+**What an attacker would still need:** to end a session this way, an answer with the other join's signature has to arrive from the backend's address at the port that the proxy uses for this session. Replayed checks, forged client addresses and passwords read from the plain HTTP signaling do not produce one. It takes either control of the path between the proxy and the backend, or a player whose connection Geyser has already dropped. The other attacks in [OPERATIONS.md](OPERATIONS.md#what-an-attacker-can-still-do) remain. Among them, someone who has read the join's password can take over the game once the player's address falls silent or leaves a check unanswered.
 
 **Limit:** the proxy remembers four other joins per session. Someone with at least four valid joins of their own who keeps forging the player's address can push out the player's new join after a quick rejoin. It then stays on the old session, with the old grant and accounting, and cannot follow a change of address until one answer gets through.
 
@@ -344,7 +346,7 @@ Key protocol properties:
 | **UDP Media Real-IP Forwarding** | Native: PPv2 v2 (`webrtc-proxy-protocol-relays`) or fallback `prefer-signaling-proxy-address` | **Not supported** |
 | **Proxy Compatibility** | **First-class fit** for non-terminating L4/L7 reverse proxy (`mc-proxy`) | **Poor fit** for single-port UDP relay; requires UDP port-range proxying + L7 SDP candidate rewriting (or full WebRTC termination), and still loses real client IP at BDS |
 
-**Conclusion:** `mc-proxy` NetherNet support should **target Geyser (and other `CloudburstMC/Network`-based servers such as WaterdogPE / PowerNukkitX) first**. Native BDS is explicitly out of scope for Phases 1–3 (see [Phase 4](#51-phased-delivery-plan)).
+**Conclusion:** `mc-proxy` NetherNet support should **target Geyser (and other `CloudburstMC/Network`-based servers such as WaterdogPE / PowerNukkitX) first**. Native BDS is explicitly out of scope for Phases 1–3 (see [Phase 4](#51-phased-delivery-plan--effort-sizing)).
 
 ### 1.3 Signaling Modes: What `mc-proxy` Can and Cannot Front
 

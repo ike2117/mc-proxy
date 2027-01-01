@@ -1,6 +1,7 @@
 services:
   mc-proxy:
     build: .
+    # Placeholder. No image is published here, so build it yourself. See docs/DEPLOYMENT.md, step 5.
     image: ghcr.io/your-user/mc-proxy:latest
     container_name: mc-proxy
     restart: unless-stopped

@@ -1,5 +1,7 @@
 # HANDOFF.md — Stealth Minecraft L4/L7 Silent-Drop Proxy
 
+> **Developer background.** This is the specification that mc-proxy was built from, with its engineering rules. You do not need it to run the proxy. See [README.md](../README.md), [DEPLOYMENT.md](DEPLOYMENT.md), [CONFIGURATION.md](CONFIGURATION.md) and [OPERATIONS.md](OPERATIONS.md) for that. Where they differ from this document, they apply.
+
 ## 1. Mission & Target Environment
 
 Build a high-performance, protocol-aware TCP & UDP reverse proxy in **Rust (`tokio`)** for vanilla, modded, and Bedrock (Geyser/Floodgate) Minecraft servers (Fabric, Forge, NeoForge, Paper, Velocity) plus proximity voice chat mods.
@@ -378,7 +380,7 @@ proxy_protocol = true
 target = "10.10.0.3:25567"
 proxy_protocol = false
 
-# Bedrock through Geyser over NetherNet: TCP signaling and UDP media. See README.md.
+# Bedrock through Geyser over NetherNet: TCP signaling and UDP media. See docs/DEPLOYMENT.md.
 [[signaling_routes]]
 name = "bedrock-signaling"
 listen_addr = "0.0.0.0:19132"
