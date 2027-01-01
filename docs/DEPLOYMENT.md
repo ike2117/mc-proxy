@@ -25,6 +25,8 @@ The examples use these values. Replace them with yours.
 10. [Join](#10-join)
 11. [Turn on enforcement](#11-turn-on-enforcement)
 
+On a new Ubuntu 24.04 VPS, [cloud-init](#cloud-init) can do the proxy side of steps 1 to 9.
+
 Later: [Upgrade](#upgrade) · [Remove](#remove) · [Run without Docker](#run-without-docker)
 
 ## 1. Check the hosts
@@ -319,6 +321,21 @@ docker compose exec mc-proxy mc-proxy unban <ADDRESS>
 ```
 
 > **Do not point a plain TCP port monitor at the Java port.** A connection that opens and closes without a word counts as malformed and is banned for 30 minutes. Use a monitor that speaks the Minecraft protocol and asks for your hostname, or add its address to `allowlist_cidrs`. This is on purpose and has no option, because scanners do the same.
+
+## Cloud-init
+
+[deploy/cloud-init.yaml](../deploy/cloud-init.yaml) sets up the proxy host on a new Ubuntu 24.04 VPS. It installs Docker and WireGuard, turns on `ufw`, applies the kernel settings, writes a config for one backend at `10.10.0.2` and starts mc-proxy in dry-run mode in `/opt/mc-proxy`.
+
+1. Edit the settings at the top of the file: at least `MC_HOSTNAMES`, and `BACKEND_PUBLIC_KEY` if the backend has a key already.
+2. Paste the file into the "user data" field when you create the VPS, and open the ports of [step 2](#2-open-the-ports) in your provider's firewall.
+3. Wait for it, then read what is left to do:
+
+   ```sh
+   cloud-init status --wait
+   sudo cat /root/mc-proxy-next-steps.txt
+   ```
+
+   If it failed, `/var/log/cloud-init-output.log` says why. Fix `/etc/mc-proxy-setup.env` and run `sudo mc-proxy-setup` again. It writes `config/config.toml` only once, so change the config there afterwards.
 
 ## Upgrade
 

@@ -1,0 +1,180 @@
+#cloud-config
+# mc-proxy on Ubuntu 24.04. It installs Docker and WireGuard, turns on ufw and starts
+# mc-proxy in dry-run mode. Edit the settings below, then paste this whole file into the
+# "user data" field when you create the VPS. See docs/DEPLOYMENT.md, "Cloud-init".
+
+write_files:
+  - path: /etc/mc-proxy-setup.env
+    permissions: "0600"
+    content: |
+      # --- EDIT THESE -------------------------------------------------------------
+      # Every name that players use, separated by spaces.
+      MC_HOSTNAMES="mc.example.com"
+      # Public key of the backend's WireGuard. It may stay empty: add it later and run
+      # mc-proxy-setup again.
+      BACKEND_PUBLIC_KEY=""
+      # true for Paper or Velocity with the PROXY protocol on, false for vanilla.
+      PROXY_PROTOCOL="true"
+      ENABLE_BEDROCK="true"
+      ENABLE_VOICE="true"
+      # The port that sshd listens on. ufw allows it. A wrong value locks you out.
+      SSH_PORT="22"
+
+  - path: /usr/local/sbin/mc-proxy-setup
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      # Safe to run again. It keeps existing keys and an already edited config.
+      set -euo pipefail
+      . /etc/mc-proxy-setup.env
+      dir=/opt/mc-proxy
+
+      case " $MC_HOSTNAMES " in
+        *.example.com\ * | "  ")
+          echo "Set MC_HOSTNAMES in /etc/mc-proxy-setup.env, then run mc-proxy-setup" >&2
+          exit 1 ;;
+      esac
+
+      # Firewall. SSH first, so that enabling ufw cannot cut the session.
+      ufw allow "$SSH_PORT/tcp"
+      ufw allow 25565/tcp
+      ufw allow 51820/udp
+      if [ "$ENABLE_BEDROCK" = true ]; then ufw allow 19132/tcp; ufw allow 19132/udp; fi
+      if [ "$ENABLE_VOICE" = true ]; then ufw allow 24454/udp; fi
+      ufw --force enable
+
+      [ -d "$dir/.git" ] || git clone https://github.com/ike2117/mc-proxy.git "$dir"
+
+      # Kernel tuning from the repository
+      modprobe tcp_bbr
+      echo tcp_bbr > /etc/modules-load.d/mc-proxy.conf
+      install -m 644 "$dir/deploy/99-mc-proxy.conf" /etc/sysctl.d/
+      sysctl --system >/dev/null
+
+      # WireGuard. The private key is made here and never leaves this host.
+      install -d -m 700 /etc/wireguard
+      (
+        umask 077
+        cd /etc/wireguard
+        test -e wg0.key || wg genkey > wg0.key
+        wg pubkey < wg0.key > wg0.pub
+        if [ ! -e wg0.conf ] || ! grep -q '^\[Peer\]' wg0.conf; then
+          {
+            printf '[Interface]\nAddress = 10.10.0.1/24\nListenPort = 51820\nMTU = 1420\n'
+            printf 'PrivateKey = %s\n' "$(cat wg0.key)"
+            if [ -n "$BACKEND_PUBLIC_KEY" ]; then
+              printf '\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.10.0.2/32\n' "$BACKEND_PUBLIC_KEY"
+            fi
+          } > wg0.conf
+        fi
+      )
+      systemctl enable wg-quick@wg0
+      systemctl restart wg-quick@wg0
+
+      # Config. Written only while it is still the sample from the repository.
+      if git -C "$dir" diff --quiet -- config/config.toml; then
+        {
+          cat <<'TOML'
+      listen_addr = "0.0.0.0:25565"
+      admin_socket = "/run/mc-proxy/mc-proxy.sock"
+      dry_run = true # Turn off after testing, see docs/DEPLOYMENT.md, step 11
+      strict_hostname = true
+      allowlist_cidrs = ["127.0.0.1/32", "10.10.0.0/24"]
+      metrics_addr = "127.0.0.1:9090"
+      TOML
+          for name in $MC_HOSTNAMES; do
+            printf '\n[routes."%s"]\ntarget = "10.10.0.2:25566"\nproxy_protocol = %s\n' \
+              "$name" "$PROXY_PROTOCOL"
+          done
+          if [ "$ENABLE_BEDROCK" = true ]; then
+            cat <<'TOML'
+
+      [[signaling_routes]]
+      name = "bedrock-signaling"
+      listen_addr = "0.0.0.0:19132"
+      target = "10.10.0.2:19132"
+      proxy_protocol = true
+
+      [[udp_routes]]
+      name = "bedrock-nethernet"
+      listen_addr = "0.0.0.0:19132"
+      target = "10.10.0.2:19132"
+      proxy_protocol = true
+      proxy_protocol_per_packet = true
+      require_active_tcp = false
+      validate_stun = true
+      require_signaling = "bedrock-signaling"
+      TOML
+          fi
+          if [ "$ENABLE_VOICE" = true ]; then
+            cat <<'TOML'
+
+      [[udp_routes]]
+      name = "simple-voice-chat"
+      listen_addr = "0.0.0.0:24454"
+      target = "10.10.0.2:24454"
+      proxy_protocol = false
+      require_active_tcp = true
+      validate_raknet_magic = false
+      TOML
+          fi
+        } > "$dir/config/config.toml"
+      fi
+
+      cd "$dir"
+      mkdir -p config/feeds config/geoip
+      install -d -o root -g root -m 700 run
+      chmod 755 config config/feeds config/geoip
+      chmod 644 config/config.toml
+
+      docker compose pull
+      docker compose run --rm -T mc-proxy check
+      docker compose up -d
+      # A running container does not see a rewritten config by itself.
+      docker compose restart mc-proxy
+
+      endpoint=${MC_HOSTNAMES%% *}
+      cat > /root/mc-proxy-next-steps.txt <<EOF
+      mc-proxy runs in DRY-RUN mode in $dir.
+
+      1. On the backend, create a WireGuard key and /etc/wireguard/wg0.conf:
+
+         [Interface]
+         Address = 10.10.0.2/32
+         MTU = 1420
+         PrivateKey = <BACKEND_PRIVATE_KEY>
+
+         [Peer]
+         PublicKey = $(cat /etc/wireguard/wg0.pub)
+         Endpoint = $endpoint:51820
+         AllowedIPs = 10.10.0.1/32
+         PersistentKeepalive = 25
+
+         Then: sudo systemctl enable --now wg-quick@wg0
+      2. If BACKEND_PUBLIC_KEY was empty, set it in /etc/mc-proxy-setup.env here and
+         run: sudo mc-proxy-setup
+      3. Set up the backend server: $dir/docs/DEPLOYMENT.md, step 4.
+      4. Point an A record for each hostname at this host, join, then turn off
+         dry_run: steps 10 and 11.
+
+      Also open the same ports in your provider's firewall.
+      EOF
+      cat /root/mc-proxy-next-steps.txt
+
+package_update: true
+package_upgrade: true
+packages:
+  - docker.io
+  - docker-compose-v2
+  - git
+  - ufw
+  - wireguard-tools
+
+runcmd:
+  - [systemctl, enable, --now, docker]
+  - [/usr/local/sbin/mc-proxy-setup]
+
+# Runs last. Reboots only if the upgrades ask for it.
+power_state:
+  mode: reboot
+  condition: test -f /var/run/reboot-required
