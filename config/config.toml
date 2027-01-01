@@ -63,7 +63,8 @@ signaling_grant_ttl_secs = 60
 max_signaling_grants = 4096
 max_signaling_grants_per_ip = 16
 # After a proxy restart, players already in game may resume for this long. 0 disables it.
-# Resumed players do not count against the per-IP limits. See "The signaling gate" in README.md.
+# Resumed players do not count against the per-IP limits, but together they can use only a
+# quarter of max_udp_sessions. See "The signaling gate" in README.md.
 signaling_resume_secs = 30
 
 # proxy_protocol must match the backend. A mismatch breaks every join.

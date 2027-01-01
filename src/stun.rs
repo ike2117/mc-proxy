@@ -42,6 +42,10 @@ pub fn binding_request(data: &[u8]) -> Option<&[u8]> {
     }
     None
 }
+/// The part of a username that the backend chose. It names one join at that backend.
+pub(crate) fn server_name(username: &[u8]) -> &[u8] {
+    username.split(|b| *b == b':').next().unwrap_or(username)
+}
 fn transaction(data: &[u8], kind: [u8; 2]) -> Option<Transaction> {
     let (header, rest) = data.split_first_chunk::<HEADER>()?;
     let size = usize::from(u16::from_be_bytes([header[2], header[3]]));
@@ -139,6 +143,7 @@ mod tests {
         assert_eq!((requested(&data), confirmed(&data)), (Some([7; 12]), None));
         data[..2].copy_from_slice(&BINDING_SUCCESS);
         assert_eq!((requested(&data), confirmed(&data)), (None, Some([7; 12])));
+        assert_eq!(server_name(b"serv:clie"), b"serv");
         // An error response, which needs no password, confirms nothing.
         data[1] = 0x11;
         assert_eq!(confirmed(&data), None);

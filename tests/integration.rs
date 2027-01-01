@@ -1324,34 +1324,76 @@ async fn ambiguous_requests_never_reach_the_backend() -> Result<()> {
 }
 #[tokio::test]
 async fn players_in_game_resume_after_a_restart() -> Result<()> {
-    let g = Gate::run("signaling_resume_secs=1\nmax_udp_sessions=8").await?;
+    let g = Gate::run("signaling_resume_secs=1\nmax_udp_sessions=12").await?;
     let player = g.sender("127.0.0.1").await?;
     // Nothing but a check can start a trial, and the backend decides what becomes of it.
     assert!(g.arrives(&player, &[22, 254, 253]).await?.is_none());
-    let relay = g.arrives(&player, &check("serv:clie")).await?;
-    assert!(relay.is_some());
     assert!(g.verified(&player, "serv:clie").await?);
-    // Forged checks get a quarter of the table and the backend never answers them.
+    let relay = g.arrives(&player, &[22, 254, 253]).await?;
+    assert!(relay.is_some());
+    // Trials and resumed players share a quarter of the table.
     let mut open = 0;
     for i in 10..20 {
         let u = g.sender(&format!("127.0.0.{i}")).await?;
-        open += usize::from(
-            g.arrives(&u, &check(&format!("fake:{i}00")))
-                .await?
-                .is_some(),
-        );
+        let data = check(&format!("fk{i}:clie"));
+        open += usize::from(g.arrives(&u, &data).await?.is_some());
     }
     assert_eq!((open, g.sessions().await?), (2, 3));
-    // A verified player is as good as a new join, also once the window has closed.
-    sleep(Duration::from_secs(1)).await;
-    let moved = g.sender("127.0.0.1").await?;
-    assert!(g.arrives(&moved, &check("serv:clie")).await?.is_some());
-    assert!(g.arrives(&moved, &check("serv:clie")).await?.is_some());
+    // Trials end on their own. The player stays, and may change ports after the window.
+    sleep(Duration::from_millis(1100)).await;
+    assert_eq!(g.sessions().await?, 1);
     let late = g.sender("127.0.0.1").await?;
     assert!(g.arrives(&late, &check("late:late")).await?.is_none());
-    // Trials end on their own. The player's sessions stay.
-    sleep(Duration::from_secs(5)).await;
+    let moved = g.sender("127.0.0.9").await?;
+    assert!(g.verified(&moved, "serv:clie").await?);
+    assert!(g.arrives(&late, &check("serv:clie")).await?.is_none());
+    assert_eq!(g.arrives(&player, &[22]).await?, relay);
     assert_eq!(g.sessions().await?, 2);
+    g.s.close().await
+}
+#[tokio::test]
+async fn resumed_joins_leave_room_for_new_ones() -> Result<()> {
+    let limits = "signaling_resume_secs=60\nmax_udp_sessions=12\nmax_udp_sessions_per_ip=9";
+    let g = Gate::run(limits).await?;
+    // Even with checks that the backend verifies.
+    let mut resumed = 0;
+    for i in 10..20 {
+        let u = g.sender("127.0.0.1").await?;
+        resumed += usize::from(g.verified(&u, &format!("sv{i}:clie")).await?);
+    }
+    assert_eq!(resumed, 3);
+    g.join("127.0.0.1", "serv", "good").await?;
+    for _ in 0..9 {
+        let u = g.sender("127.0.0.1").await?;
+        assert!(g.arrives(&u, &check("serv:good")).await?.is_some());
+    }
+    assert_eq!(g.sessions().await?, 12);
+    g.s.close().await
+}
+#[tokio::test]
+async fn only_the_backend_keeps_an_ice_session() -> Result<()> {
+    let g = Gate::run("signaling_resume_secs=0\nudp_session_timeout_secs=1").await?;
+    g.join("127.0.0.1", "serv", "clie").await?;
+    // It does so for longer than the timeout, also alone. The client does not.
+    for (client, backend, kept) in [(true, true, 1), (true, false, 0), (false, true, 1)] {
+        let player = g.sender("127.0.0.1").await?;
+        let relay = g.arrives(&player, &check("serv:clie")).await?;
+        let relay = relay.ok_or_else(|| anyhow::anyhow!("no session"))?;
+        for _ in 0..6 {
+            sleep(Duration::from_millis(250)).await;
+            if client {
+                player.send(&[22]).await?;
+            }
+            if backend {
+                g.udp.send_to(b"raw", relay).await?;
+            }
+        }
+        assert_eq!(g.sessions().await?, kept, "{client} {backend}");
+        // Let the session end, and clear what the mock backend has received.
+        sleep(Duration::from_millis(1100)).await;
+        while timeout(QUIET, g.udp.recv(&mut [0; 256])).await.is_ok() {}
+        assert_eq!(g.sessions().await?, 0);
+    }
     g.s.close().await
 }
 #[tokio::test]
@@ -1401,16 +1443,14 @@ async fn gate_reload_and_validation() -> Result<()> {
 async fn forged_checks_use_up_nothing_of_the_address_they_name() -> Result<()> {
     let g = Gate::run("signaling_resume_secs=60\nmax_udp_sessions_per_ip=2").await?;
     // Every source port of the victim's address looks like another trial.
-    let mut open = 0;
     for i in 10..15 {
         let u = g.sender("127.0.0.1").await?;
-        open += usize::from(
-            g.arrives(&u, &check(&format!("fake:{i}00")))
-                .await?
-                .is_some(),
-        );
+        let data = check(&format!("fk{i}:clie"));
+        assert!(g.arrives(&u, &data).await?.is_some());
     }
-    assert_eq!(open, 2);
+    // A player in game at that address still resumes, and another can join.
+    let resumed = g.sender("127.0.0.1").await?;
+    assert!(g.verified(&resumed, "serv:old1").await?);
     g.join("127.0.0.1", "serv", "good").await?;
     for _ in 0..2 {
         let player = g.sender("127.0.0.1").await?;
@@ -1440,7 +1480,16 @@ async fn a_resumed_join_pays_for_itself() -> Result<()> {
 }
 #[tokio::test]
 async fn only_an_answer_to_the_check_confirms_a_trial() -> Result<()> {
-    let g = Gate::run("signaling_resume_secs=1\nmax_udp_sessions=4").await?;
+    let g = Gate::run("signaling_resume_secs=60\nmax_udp_sessions=4").await?;
+    // Confirming works while the table is full.
+    let mut open = Vec::new();
+    for name in ["aaaa", "bbbb", "cccc"] {
+        g.join("127.0.0.2", "serv", name).await?;
+        let u = g.sender("127.0.0.2").await?;
+        let data = check(&format!("serv:{name}"));
+        assert!(g.arrives(&u, &data).await?.is_some());
+        open.push(u);
+    }
     let fake = g.sender("127.0.0.1").await?;
     let data = check("fake:name");
     let relay = g.arrives(&fake, &data).await?;
@@ -1455,17 +1504,7 @@ async fn only_an_answer_to_the_check_confirms_a_trial() -> Result<()> {
         }
         assert!(timeout(QUIET, fake.recv(&mut [0; 64])).await.is_err());
     }
-    // A later check counts as well, and confirming works while the table is full.
-    let mut open = Vec::new();
-    for name in ["aaaa", "bbbb", "cccc"] {
-        g.join("127.0.0.2", "serv", name).await?;
-        let u = g.sender("127.0.0.2").await?;
-        assert!(g
-            .arrives(&u, &check(&format!("serv:{name}")))
-            .await?
-            .is_some());
-        open.push(u);
-    }
+    // A later check counts as well.
     assert_eq!(g.sessions().await?, 4);
     let mut later = data.clone();
     later[19] = 1;
@@ -1558,5 +1597,27 @@ async fn a_reload_shrinks_the_remembered_joins() -> Result<()> {
         let data = check(&format!("serv:{name}"));
         assert_eq!(g.arrives(&u, &data).await?.is_some(), kept, "{name}");
     }
+    g.s.close().await
+}
+#[tokio::test]
+async fn a_trial_carries_only_checks_of_its_own_join() -> Result<()> {
+    let g = Gate::run("signaling_resume_secs=60").await?;
+    let u = g.sender("127.0.0.1").await?;
+    let made_up = check("made:upup");
+    let relay = g.arrives(&u, &made_up).await?;
+    assert!(relay.is_some());
+    // The backend would answer the client's genuine check. The client picks the transaction
+    // ID, so it can be that of the made-up one.
+    let same = check("serv:real");
+    assert_eq!(same[8..20], made_up[8..20]);
+    let mut other = same.clone();
+    other[19] = 1;
+    for data in [&same[..], &other, &[22, 254, 253]] {
+        assert!(g.arrives(&u, data).await?.is_none());
+    }
+    assert_eq!(g.arrives(&u, &made_up).await?, relay);
+    // Once the made-up trial is over, the genuine check gets its own.
+    sleep(Duration::from_millis(1100)).await;
+    assert!(g.verified(&u, "serv:real").await?);
     g.s.close().await
 }

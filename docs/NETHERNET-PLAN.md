@@ -40,7 +40,7 @@ Checked on 2026-12-31 with the same versions and topology as Phase 1. Again, no 
 | 600 forged checks per second from 2,000 addresses, gate off | All 4,096 sessions in use. A new join failed. |
 | The same flood, gate on | No session opened. A player in game was unaffected and a new player joined. |
 | A real player's `USERNAME` replayed from 2,000 addresses | 16 sessions, all charged to that player's address. The player stayed in game. Another join from the same address failed. |
-| Client port and IP address changed in game | Play resumed. |
+| Client port and IP address changed in game | Play resumed. This holds only while the old port still reaches the client. See [Second Review](#second-review). |
 | Proxy restarted in game | Play resumed, with a pause of a few seconds. |
 | UDP route changed by a reload in game, twice | Play resumed both times. |
 | Proxy restarted with `signaling_resume_secs = 0` | The player was disconnected after about 27 seconds. |
@@ -66,6 +66,31 @@ A review of Phase 2 led to these changes, checked on 2026-12-31 with the same ve
 | HTTP forms that two parsers could read differently | Checked against the Netty 4.1.139 HTTP classes in Geyser. It refuses form feeds and other control characters in headers, and chunked HTTP/1.0, so these could not hide a request. The proxy now refuses them too. |
 | `Expect` with an unknown value | Netty answers 417 and then reads the body as a new request. The proxy refuses it. |
 | Proxy restarted in game | Play resumed after 5.5 seconds, and another player joined. |
+
+### Second Review
+
+A second review found that the resume window kept too much state of its own. Resumed joins no longer get a grant, which removes most of the special cases above. The rest of this section replaces what [Review Fixes](#review-fixes) says about trials and resumed joins.
+
+| Problem | Result |
+| --- | --- |
+| A trial for a made-up name could be confirmed with the client's own check | Reproduced in a test. Comparing the name of each recorded check would not be enough, because the client picks the transaction ID and can send both checks with the same one. A trial now forwards only checks of its own join. |
+| Resumed joins had no common limit and a full per-IP allowance each | Trials and resumed joins share a quarter of the table, and each join gets two sessions. The key is the server's half of the ICE name, which the client cannot choose. |
+| A client could keep a session open without any answer | On ICE routes only traffic from the backend keeps a session open. Requiring both sides was tried and dropped: after a port change Geyser may go on sending through the old port, and ending that session disconnected the player. |
+| 16 forged checks kept a player from resuming | Trials no longer count per source address. They end after 1 second instead of 5, so filling the shared slots takes about 1,000 checks per second instead of 200. One address can now try that, within `udp_packets_per_sec`. |
+| Every join sorted all grants under the lock | A join looks only at the grants of its own address, and at all of them only when the table is full. A check without a grant allocates nothing. |
+| A vertical tab after an ICE name | libdatachannel trims it, and now the proxy does too. |
+
+The live test used the same versions and topology, with a new client built on the transport and protocol libraries in the Geyser jar, which reached the game and chatted. Again, no retail client was available.
+
+| Live check | Result |
+| --- | --- |
+| Proxy killed and restarted with two players in game | Both resumed after 3 to 6 seconds. A third joined during the window. |
+| The same under 900 forged checks per second from one address | All three players resumed. |
+| The same under 5,000 per second from 150 forged addresses | All 1,024 shared slots stayed in use. One of three players was disconnected and another paused for 23 seconds. |
+| Client port changed after the window, old port still reaching the client | The resumed player stayed in game. |
+| Client port changed, old port dead | The player was disconnected after about 25 seconds, with this version and the one before it, and without any restart. The new port was let in and Geyser answered its checks, but sent the game to the old port. |
+
+**Why the window stays:** without it every proxy restart disconnects all Bedrock players. What an attacker gains from it is now limited to a quarter of the session table and to stopping other players from resuming. Setting `signaling_resume_secs = 0` removes both.
 
 ---
 

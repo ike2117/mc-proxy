@@ -3,37 +3,34 @@
 //! forged one without comparing addresses, which may differ between TCP and UDP.
 use crate::config::Limits;
 use parking_lot::Mutex;
-use std::{
-    cmp::Reverse,
-    collections::{HashMap, HashSet},
-    net::Ipv4Addr,
-    sync::Arc,
-    time::Duration,
-};
+use std::{cmp::Reverse, collections::HashMap, net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
-/// Who pays for the sessions of a join.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum Owner {
-    // The address that signaled. TCP proves it, unlike the source of a datagram.
-    Address(Ipv4Addr),
-    // A join from before a restart, by its number. Nothing proves which address it came from,
-    // so it pays for itself.
-    Resumed(u64),
+struct Life {
+    sessions: usize,
+    // When the grant expires, unless a session is using it.
+    until: Instant,
 }
 struct Grant {
-    owner: Owner,
+    // The index of a signaling route, and the username of its joins.
+    route: usize,
+    name: Arc<[u8]>,
+    // The address that signaled. TCP proves it, unlike the source of a datagram.
+    owner: Ipv4Addr,
     order: u64,
-    // When the grant expires, unless a session is using it.
-    until: Mutex<Instant>,
+    life: Mutex<Life>,
 }
 impl Grant {
-    // The table holds one reference and each session another.
-    fn used(self: &Arc<Self>) -> bool {
-        Arc::strong_count(self) > 1
+    fn used(&self) -> bool {
+        self.life.lock().sessions > 0
     }
-    fn valid(self: &Arc<Self>, now: Instant) -> bool {
-        self.used() || *self.until.lock() > now
+    fn valid(&self, now: Instant) -> bool {
+        let life = self.life.lock();
+        life.sessions > 0 || life.until > now
+    }
+    /// The lowest rank goes first: the oldest, but those in use last.
+    fn rank(&self) -> (bool, u64) {
+        (self.used(), self.order)
     }
 }
 /// Keeps a grant valid for as long as a session exists, so that a player whose port changes
@@ -43,66 +40,102 @@ pub(crate) struct Ticket {
     ttl: Duration,
 }
 impl Ticket {
-    pub(crate) fn owner(&self) -> Owner {
+    fn new(grant: Arc<Grant>, ttl: Duration) -> Self {
+        grant.life.lock().sessions += 1;
+        Self { grant, ttl }
+    }
+    /// Who pays for the sessions of the join.
+    pub(crate) fn owner(&self) -> Ipv4Addr {
         self.grant.owner
     }
 }
 impl Drop for Ticket {
     fn drop(&mut self) {
-        *self.grant.until.lock() = Instant::now() + self.ttl;
+        let mut life = self.grant.life.lock();
+        debug_assert!(life.sessions > 0);
+        life.sessions -= 1;
+        life.until = Instant::now() + self.ttl;
     }
 }
-/// The index of a signaling route, and the username of its joins.
-type Key = (usize, Box<[u8]>);
+/// Holds every grant twice: by route and name for a lookup, and by owner for the limits.
 #[derive(Default)]
 struct Table {
     next: u64,
-    grants: HashMap<Key, Arc<Grant>>,
+    total: usize,
+    names: HashMap<usize, HashMap<Arc<[u8]>, Arc<Grant>>>,
+    owners: HashMap<Ipv4Addr, Vec<Arc<Grant>>>,
 }
 impl Table {
-    /// Applies the limits, and leaves room for one more grant of the given owner. Drops the
-    /// oldest first, but those in use last.
-    fn trim(&mut self, coming: Option<Owner>, l: &Limits) {
-        let now = Instant::now();
-        self.grants.retain(|_, g| g.valid(now));
-        let mut owned: HashMap<Owner, usize> = coming.into_iter().map(|o| (o, 1)).collect();
-        let mut total = owned.len();
-        let mut all: Vec<_> = self
-            .grants
-            .values()
-            .map(|g| (g.used(), g.order, g.owner))
-            .collect();
-        all.sort_unstable_by_key(|(used, order, _)| Reverse((*used, *order)));
-        let mut excess = HashSet::new();
-        for (_, order, owner) in all {
-            let n = owned.entry(owner).or_default();
-            if *n >= l.max_signaling_grants_per_ip || total >= l.max_signaling_grants {
-                excess.insert(order);
-            } else {
-                *n += 1;
-                total += 1;
+    fn get(&self, route: usize, name: &[u8]) -> Option<&Arc<Grant>> {
+        self.names.get(&route)?.get(name)
+    }
+    fn all(&self) -> impl Iterator<Item = &Arc<Grant>> {
+        self.owners.values().flatten()
+    }
+    fn owned(&self, ip: Ipv4Addr) -> &[Arc<Grant>] {
+        self.owners.get(&ip).map_or(&[], Vec::as_slice)
+    }
+    fn link(&mut self, grant: Arc<Grant>) {
+        let names = self.names.entry(grant.route).or_default();
+        let previous = names.insert(grant.name.clone(), grant.clone());
+        debug_assert!(previous.is_none());
+        self.owners.entry(grant.owner).or_default().push(grant);
+        self.total += 1;
+    }
+    fn unlink(&mut self, grant: &Arc<Grant>) {
+        if let Some(names) = self.names.get_mut(&grant.route) {
+            names.remove(&grant.name);
+        }
+        if let Some(owned) = self.owners.get_mut(&grant.owner) {
+            owned.retain(|g| !Arc::ptr_eq(g, grant));
+            if owned.is_empty() {
+                self.owners.remove(&grant.owner);
             }
         }
-        if !excess.is_empty() {
-            self.grants.retain(|_, g| !excess.contains(&g.order));
-        }
-        debug_assert!(self.grants.len() <= l.max_signaling_grants);
+        self.total -= 1;
     }
-    /// Replaces a grant of the same name. No owner means a join from before a restart.
-    fn insert(&mut self, key: Key, owner: Option<Ipv4Addr>, l: &Limits) -> Arc<Grant> {
-        debug_assert!(key.1.len() <= 2 * MAX_UFRAG + 1);
-        let order = self.next;
-        self.next += 1;
-        let owner = owner.map_or(Owner::Resumed(order), Owner::Address);
-        self.grants.remove(&key);
-        self.trim(Some(owner), l);
-        let grant = Arc::new(Grant {
-            owner,
-            order,
-            until: Mutex::new(Instant::now() + ttl(l)),
-        });
-        self.grants.insert(key, grant.clone());
-        grant
+    /// Rebuilds the table within the limits. Sorts all grants, so only a reload does this.
+    fn trim(&mut self, l: &Limits) {
+        let now = Instant::now();
+        let mut kept: Vec<_> = self.all().filter(|g| g.valid(now)).cloned().collect();
+        kept.sort_by_cached_key(|g| Reverse(g.rank()));
+        *self = Self {
+            next: self.next,
+            ..Self::default()
+        };
+        for grant in kept {
+            let owned = self.owned(grant.owner).len();
+            if self.total < l.max_signaling_grants && owned < l.max_signaling_grants_per_ip {
+                self.link(grant);
+            }
+        }
+    }
+    /// Makes room for one more grant of the given owner. Looks at every grant only if the
+    /// table is full.
+    fn reserve(&mut self, ip: Ipv4Addr, l: &Limits) {
+        // A join may race with a reload that lowers the limits.
+        if self.total > l.max_signaling_grants
+            || self.owned(ip).len() > l.max_signaling_grants_per_ip
+        {
+            self.trim(l);
+        }
+        let now = Instant::now();
+        let expired = |g: &&Arc<Grant>| !g.valid(now);
+        let mut gone: Vec<_> = self.owned(ip).iter().filter(expired).cloned().collect();
+        gone.iter().for_each(|g| self.unlink(g));
+        if self.owned(ip).len() >= l.max_signaling_grants_per_ip {
+            let first = self.owned(ip).iter().min_by_key(|g| g.rank()).cloned();
+            first.iter().for_each(|g| self.unlink(g));
+        }
+        if self.total >= l.max_signaling_grants {
+            gone = self.all().filter(expired).cloned().collect();
+            gone.iter().for_each(|g| self.unlink(g));
+        }
+        if self.total >= l.max_signaling_grants {
+            let first = self.all().min_by_key(|g| g.rank()).cloned();
+            first.iter().for_each(|g| self.unlink(g));
+        }
+        debug_assert!(self.total < l.max_signaling_grants);
     }
 }
 #[derive(Default)]
@@ -111,36 +144,40 @@ impl Grants {
     /// Counts the joins that may still open a session.
     pub(crate) fn total(&self) -> usize {
         let now = Instant::now();
-        let table = self.0.lock();
-        table.grants.values().filter(|g| g.valid(now)).count()
+        self.0.lock().all().filter(|g| g.valid(now)).count()
     }
     /// Drops what exceeds the limits after a reload.
     pub(crate) fn shrink(&self, l: &Limits) {
-        self.0.lock().trim(None, l);
+        self.0.lock().trim(l);
     }
-    /// Records a join on the signaling route with the given index.
+    /// Records a join on the signaling route with the given index. Replaces one of the same
+    /// name.
     pub(crate) fn insert(&self, route: usize, name: &[u8], owner: Ipv4Addr, l: &Limits) {
-        self.0.lock().insert((route, name.into()), Some(owner), l);
+        debug_assert!(name.len() <= 2 * MAX_UFRAG + 1);
+        let mut table = self.0.lock();
+        if let Some(old) = table.get(route, name).cloned() {
+            table.unlink(&old);
+        }
+        table.reserve(owner, l);
+        let order = table.next;
+        table.next += 1;
+        table.link(Arc::new(Grant {
+            route,
+            name: name.into(),
+            owner,
+            order,
+            life: Mutex::new(Life {
+                sessions: 0,
+                until: Instant::now() + ttl(l),
+            }),
+        }));
     }
+    /// Runs for every check that has no session yet, so it must not allocate.
     pub(crate) fn find(&self, route: usize, name: &[u8], l: &Limits) -> Option<Ticket> {
         let table = self.0.lock();
-        let grant = table.grants.get(&(route, name.into()))?;
-        grant.valid(Instant::now()).then(|| Ticket {
-            grant: grant.clone(),
-            ttl: ttl(l),
-        })
-    }
-    /// Finds the grant of a join that the backend still knows, or records it. Sessions that
-    /// resume the same join at once must share one grant.
-    pub(crate) fn resume(&self, route: usize, name: &[u8], l: &Limits) -> Ticket {
-        let mut table = self.0.lock();
-        let key = (route, name.into());
-        let known = table.grants.get(&key).filter(|g| g.valid(Instant::now()));
-        let grant = match known.cloned() {
-            Some(grant) => grant,
-            None => table.insert(key, None, l),
-        };
-        Ticket { grant, ttl: ttl(l) }
+        let grant = table.get(route, name)?;
+        let valid = grant.valid(Instant::now());
+        valid.then(|| Ticket::new(grant.clone(), ttl(l)))
     }
 }
 fn ttl(l: &Limits) -> Duration {
@@ -160,7 +197,9 @@ pub(crate) fn username(offer: &[u8], answer: &[u8]) -> Option<Vec<u8>> {
 fn ufrag(sdp: &[u8]) -> Option<&[u8]> {
     let (mut found, mut media) = (None, 0);
     for line in sdp.split(|b| *b == b'\n') {
-        let line = line.trim_ascii_end();
+        // As isspace() in C, which counts a vertical tab. trim_ascii_end() does not.
+        let end = line.iter().rposition(|b| !matches!(b, b' ' | 9..=13));
+        let line = &line[..end.map_or(0, |i| i + 1)];
         if line.starts_with(b"m=") {
             media += 1;
         } else if let Some(value) = line.strip_prefix(b"a=ice-ufrag:") {
@@ -199,6 +238,7 @@ mod tests {
         // The first media section wins over the session, and later sections do not count.
         let sdp = b"a=ice-ufrag:aaaa\nm=1\na=ice-ufrag:bbbb\nm=2\na=ice-ufrag:cccc";
         assert_eq!(ufrag(sdp), Some(&b"bbbb"[..]));
+        assert_eq!(ufrag(b"a=ice-ufrag:abcd \t\x0b\x0c\r"), Some(&b"abcd"[..]));
         for bad in [
             &b""[..],
             b"a=ice-ufrag:abc",
@@ -218,7 +258,7 @@ mod tests {
         assert!(grants.find(0, b"two", &l).is_none());
         tokio::time::advance(Duration::from_secs(9)).await;
         let ticket = grants.find(0, b"one", &l);
-        assert_eq!(ticket.as_ref().map(Ticket::owner), Some(Owner::Address(A)));
+        assert_eq!(ticket.as_ref().map(Ticket::owner), Some(A));
         // A long game keeps the grant. It then lasts for one more lifetime.
         tokio::time::advance(Duration::from_secs(9999)).await;
         grants.insert(0, b"two", A, &l);
@@ -229,9 +269,9 @@ mod tests {
         tokio::time::advance(Duration::from_secs(11)).await;
         assert!(grants.find(0, b"one", &l).is_none());
         // Expired grants do not count, also before the next join clears them out.
-        assert_eq!((grants.total(), grants.0.lock().grants.len()), (0, 2));
+        assert_eq!((grants.total(), grants.0.lock().total), (0, 2));
         grants.insert(0, b"new", A, &l);
-        assert_eq!((grants.total(), grants.0.lock().grants.len()), (1, 1));
+        assert_eq!((grants.total(), grants.0.lock().total), (1, 1));
     }
     #[test]
     fn one_address_replaces_only_its_own_grants() {
@@ -287,19 +327,20 @@ mod tests {
         grants.insert(1, b"same", B, &l);
         for (route, owner) in [(0, Some(A)), (1, Some(B)), (2, None)] {
             let found = grants.find(route, b"same", &l).map(|t| t.owner());
-            assert_eq!(found, owner.map(Owner::Address));
+            assert_eq!(found, owner);
         }
     }
     #[test]
-    fn resumed_joins_share_one_grant_and_belong_to_no_address() {
+    fn a_repeated_name_moves_to_the_new_owner() {
         let (grants, l) = (Grants::default(), limits(8, 1));
-        grants.insert(0, b"signaled", A, &l);
-        let owner = |name: &[u8]| grants.resume(0, name, &l).owner();
-        assert_eq!(owner(b"signaled"), Owner::Address(A));
-        let first = owner(b"old");
-        assert!(matches!(first, Owner::Resumed(_)));
-        assert_eq!(owner(b"old"), first);
-        assert_ne!(owner(b"other"), first);
-        assert_eq!(grants.total(), 3);
+        grants.insert(0, b"same", A, &l);
+        let playing = grants.find(0, b"same", &l);
+        grants.insert(0, b"same", B, &l);
+        grants.insert(0, b"next", A, &l);
+        assert_eq!(playing.map(|t| t.owner()), Some(A));
+        for name in [&b"same"[..], b"next"] {
+            assert!(grants.find(0, name, &l).is_some());
+        }
+        assert_eq!((grants.total(), grants.0.lock().total), (2, 2));
     }
 }

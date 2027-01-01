@@ -13,7 +13,7 @@ use tokio::io::Interest;
 
 use crate::{
     config::{Limits, Udp},
-    grants::{Owner, Ticket},
+    grants::Ticket,
     ppv2, stun, App, RuntimeState,
 };
 use anyhow::{ensure, Result};
@@ -33,8 +33,10 @@ use tokio::{
 
 // After a start, only the backend still knows the players in game. For signaling_resume_secs
 // a check without a grant may open a trial session. It ends after this time unless the
-// backend, which can verify the check, has answered it.
-const TRIAL: Duration = Duration::from_secs(5);
+// backend, which can verify the check, has answered it. Clients repeat a lost check.
+const TRIAL: Duration = Duration::from_secs(1);
+// A player whose port changes needs a second session while the first one times out.
+const RESUMED_SESSIONS: usize = 2;
 
 const MAGIC: [u8; 16] = [
     0, 255, 255, 0, 254, 254, 254, 254, 253, 253, 253, 253, 18, 52, 86, 120,
@@ -57,138 +59,147 @@ pub fn bind(addr: SocketAddrV4) -> Result<UdpSocket> {
     Ok(UdpSocket::from_std(sock.into())?)
 }
 /// Whose share of sessions one uses.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Share {
-    Of(Owner),
-    // A source that nothing has proved. Apart, so that forged checks use up nothing of the
-    // address they name.
-    Trial(Ipv4Addr),
+    // The address that signaled, or the source on a route without signaling.
+    Address(Ipv4Addr),
+    // A join from before a restart, by the backend's ICE name. Nothing proves which address
+    // it came from, so it counts against none.
+    Resumed(Box<[u8]>),
+}
+#[derive(Default)]
+struct Resumed {
+    sessions: usize,
+    // The backend has answered a check of this join.
+    proven: bool,
 }
 #[derive(Default)]
 struct Usage {
     total: usize,
-    trials: usize,
-    counts: HashMap<Share, usize>,
+    addresses: HashMap<Ipv4Addr, usize>,
+    // Sessions of all resumed joins, trials included.
+    resuming: usize,
+    resumed: HashMap<Box<[u8]>, Resumed>,
 }
 impl Usage {
-    fn add(&mut self, share: Share, l: &Limits) -> bool {
-        let trial = matches!(share, Share::Trial(_));
-        // Trials get a quarter of the table, so that forged ones leave room for joins.
-        if self.total >= l.max_udp_sessions
-            || (trial && self.trials >= l.max_udp_sessions.div_ceil(4))
-            || self.counts.get(&share).copied().unwrap_or(0) >= l.max_udp_sessions_per_ip
-        {
+    fn add(&mut self, ip: Ipv4Addr, l: &Limits) -> bool {
+        let used = self.addresses.get(&ip).copied().unwrap_or(0);
+        if self.total >= l.max_udp_sessions || used >= l.max_udp_sessions_per_ip {
             return false;
         }
-        *self.counts.entry(share).or_default() += 1;
+        self.addresses.insert(ip, used + 1);
         self.total += 1;
-        self.trials += usize::from(trial);
         true
     }
-    fn remove(&mut self, share: Share) {
+    /// Adds a trial session. Once the window has closed, only a join that has already resumed
+    /// may open another. An error names the metric to count.
+    fn resume(&mut self, server: &[u8], window: bool, l: &Limits) -> Result<(), &'static str> {
+        let known = self.resumed.get(server);
+        if !window && !known.is_some_and(|r| r.proven) {
+            return Err("signaling_grant");
+        }
+        // Trials and resumed joins together get a quarter of the table, and joins that the
+        // proxy has seen keep the rest.
+        if self.total >= l.max_udp_sessions
+            || self.resuming >= l.max_udp_sessions.div_ceil(4)
+            || known.is_some_and(|r| r.sessions >= RESUMED_SESSIONS)
+        {
+            return Err("udp_limit");
+        }
+        self.resumed.entry(server.into()).or_default().sessions += 1;
+        self.resuming += 1;
+        self.total += 1;
+        Ok(())
+    }
+    fn remove(&mut self, share: &Share) {
         debug_assert!(self.total > 0);
         self.total -= 1;
-        self.trials -= usize::from(matches!(share, Share::Trial(_)));
-        if let Some(n) = self.counts.get_mut(&share) {
-            debug_assert!(*n > 0);
-            *n -= 1;
-            if *n == 0 {
-                let removed = self.counts.remove(&share);
-                debug_assert_eq!(removed, Some(0));
+        match share {
+            Share::Address(ip) => {
+                if let Some(n) = self.addresses.get_mut(ip) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.addresses.remove(ip);
+                    }
+                }
+            }
+            Share::Resumed(server) => {
+                self.resuming -= 1;
+                if let Some(r) = self.resumed.get_mut(server) {
+                    r.sessions -= 1;
+                    if r.sessions == 0 {
+                        self.resumed.remove(server);
+                    }
+                }
             }
         }
     }
 }
 #[derive(Default)]
 pub struct Quota(Mutex<Usage>);
-struct Permit {
-    app: Arc<App>,
-    share: Share,
-}
 impl Quota {
     pub fn total(&self) -> usize {
         self.0.lock().total
     }
-    fn reserve(app: &Arc<App>, share: Share, l: &Limits) -> Option<Permit> {
-        let app = app.clone();
-        let added = app.udp.0.lock().add(share, l);
-        added.then(|| Permit { app, share })
-    }
 }
-impl Permit {
-    /// Moves the session to another share in one step, so that no other session can take its
-    /// place meanwhile. Returns false, and changes nothing, if that share is used up.
-    fn transfer(&mut self, share: Share, l: &Limits) -> bool {
-        let mut usage = self.app.udp.0.lock();
-        let used = usage.counts.get(&share).copied().unwrap_or(0);
-        if used >= l.max_udp_sessions_per_ip {
-            return false;
-        }
-        usage.remove(self.share);
-        // A reload may have lowered the total. The session was there before.
-        *usage.counts.entry(share).or_default() += 1;
-        usage.total += 1;
-        usage.trials += usize::from(matches!(share, Share::Trial(_)));
-        self.share = share;
-        true
-    }
+/// A place in the session table.
+struct Permit {
+    app: Arc<App>,
+    share: Share,
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.app.udp.0.lock().remove(self.share);
+        self.app.udp.0.lock().remove(&self.share);
     }
-}
-/// A session that the backend has yet to confirm.
-struct Trial {
-    // The signaling route and the username of the join.
-    route: usize,
-    name: Vec<u8>,
-    // The latest checks passed on. Clients may send more before the first answer.
-    checks: [Option<stun::Transaction>; 4],
-}
-#[derive(Debug, PartialEq)]
-enum Verdict {
-    Open,
-    Unproven,
-    Full,
 }
 /// What a session holds while it exists.
 struct Admission {
     permit: Permit,
-    ticket: Option<Ticket>,
-    trial: Option<Trial>,
+    // Keeps the join valid. Resumed sessions have none.
+    _ticket: Option<Ticket>,
+    // The latest checks passed on, until the backend confirms the session. Clients may send
+    // more than one before the first answer.
+    trial: Option<[Option<stun::Transaction>; 4]>,
 }
 impl Admission {
-    fn sent(&mut self, data: &[u8]) {
-        if let (Some(trial), Some(id)) = (&mut self.trial, stun::requested(data)) {
-            trial.checks.rotate_right(1);
-            trial.checks[0] = Some(id);
+    /// Decides whether to pass on a datagram. A trial carries only checks of its own join.
+    /// Otherwise a client could have the backend answer a check of another join, with a
+    /// transaction ID it chose, and so confirm a made-up one.
+    fn sent(&mut self, data: &[u8]) -> bool {
+        let Some(checks) = &mut self.trial else {
+            return true;
+        };
+        let Share::Resumed(own) = &self.permit.share else {
+            return false;
+        };
+        if stun::binding_request(data).map(stun::server_name) != Some(own) {
+            return false;
         }
+        checks.rotate_right(1);
+        checks[0] = stun::requested(data);
+        true
     }
-    /// Turns a trial into an ordinary session once the backend answers one of its checks,
-    /// because it answers only those it could verify. Other data proves nothing: the backend
-    /// may still be sending to an earlier session that had the same port.
+    /// Decides whether to pass on a datagram from the backend. An answer to one of its checks
+    /// ends the trial, because the backend answers only those it could verify. Other data
+    /// proves nothing: the backend may still be sending to an earlier session that had the
+    /// same port.
     ///
     /// The answer does not prove the player's address. Anyone in the game can send a valid
-    /// check from a forged one, so the join itself pays for the session.
-    fn received(&mut self, app: &App, data: &[u8]) -> Verdict {
-        let Some(trial) = &self.trial else {
-            return Verdict::Open;
+    /// check from a forged one.
+    fn received(&mut self, data: &[u8]) -> bool {
+        let Some(checks) = &self.trial else {
+            return true;
         };
         let answered = stun::confirmed(data);
-        if answered.is_none() || !trial.checks.contains(&answered) {
-            return Verdict::Unproven;
+        if answered.is_none() || !checks.contains(&answered) {
+            return false;
         }
-        let state = app.state.load();
-        let l = &state.config.limits;
-        let ticket = app.grants.resume(trial.route, &trial.name, l);
-        if !self.permit.transfer(Share::Of(ticket.owner()), l) {
-            return Verdict::Full;
+        if let Share::Resumed(server) = &self.permit.share {
+            if let Some(r) = self.permit.app.udp.0.lock().resumed.get_mut(server) {
+                r.proven = true;
+            }
         }
-        debug_assert!(self.ticket.is_none());
-        self.ticket = Some(ticket);
         self.trial = None;
-        Verdict::Open
+        true
     }
 }
 struct Session {
@@ -245,11 +256,9 @@ impl Session {
                     if n > 2048 || !allowed(app, &self.route, *self.peer.ip()) {
                         continue;
                     }
-                    let verdict = self.admission.lock().received(app, &buf[..n]);
-                    if verdict == Verdict::Unproven {
+                    if !self.admission.lock().received(&buf[..n]) {
                         continue;
                     }
-                    ensure!(verdict == Verdict::Open, "no session left for a resumed player");
                     *self.last.lock() = Instant::now();
                     ensure!(respond(front, &buf[..n], self.peer, self.dst).await? == n);
                 }
@@ -258,7 +267,9 @@ impl Session {
     }
     async fn send(&self, data: &[u8], first: bool, local: SocketAddrV4) -> Result<()> {
         ensure!(data.len() <= 2048);
-        self.admission.lock().sent(data);
+        if !self.admission.lock().sent(data) {
+            return Ok(());
+        }
         let mut packet = [0; 2076];
         let payload =
             if self.route.proxy_protocol && (first || self.route.proxy_protocol_per_packet) {
@@ -269,7 +280,12 @@ impl Session {
                 data
             };
         ensure!(self.socket.send(payload).await? == payload.len());
-        *self.last.lock() = Instant::now();
+        // An ICE peer answers every check, so a backend that stays silent has no such player,
+        // and what the client sends must not keep the session open. The reverse does not hold:
+        // the backend may still play through a port that the client no longer sends from.
+        if !self.route.validate_stun {
+            *self.last.lock() = Instant::now();
+        }
         Ok(())
     }
 }
@@ -310,32 +326,45 @@ impl Listener {
             &[]
         };
         let l = &s.config.limits;
-        let (mut share, mut ticket, mut trial) = (Share::Of(Owner::Address(ip)), None, None);
-        if let Some(wanted) = &r.require_signaling {
-            let mut routes = s.config.signaling_routes.iter();
-            let route = routes
-                .position(|x| x.name == *wanted)
-                .ok_or("signaling_grant")?;
-            ticket = self.app.grants.find(route, name, l);
-            match &ticket {
-                // The source of a datagram can be forged, so the join decides who pays.
-                Some(ticket) => share = Share::Of(ticket.owner()),
-                None if Instant::now() < self.resume_until => {
-                    share = Share::Trial(ip);
-                    trial = Some(Trial {
-                        route,
-                        name: name.to_vec(),
-                        checks: [None; 4],
-                    });
-                }
-                None => return Err("signaling_grant"),
-            }
+        let Some(wanted) = &r.require_signaling else {
+            return self.charge(ip, None, l);
+        };
+        let mut routes = s.config.signaling_routes.iter();
+        let route = routes
+            .position(|x| x.name == *wanted)
+            .ok_or("signaling_grant")?;
+        // The source of a datagram can be forged, so the address that signaled pays.
+        if let Some(ticket) = self.app.grants.find(route, name, l) {
+            return self.charge(ticket.owner(), Some(ticket), l);
         }
-        let permit = Quota::reserve(&self.app, share, l).ok_or("udp_limit")?;
+        let server = stun::server_name(name);
+        let window = Instant::now() < self.resume_until;
+        self.app.udp.0.lock().resume(server, window, l)?;
         Ok(Admission {
-            permit,
-            ticket,
-            trial,
+            permit: Permit {
+                app: self.app.clone(),
+                share: Share::Resumed(server.into()),
+            },
+            _ticket: None,
+            trial: Some([None; 4]),
+        })
+    }
+    fn charge(
+        &self,
+        ip: Ipv4Addr,
+        ticket: Option<Ticket>,
+        l: &Limits,
+    ) -> Result<Admission, &'static str> {
+        if !self.app.udp.0.lock().add(ip, l) {
+            return Err("udp_limit");
+        }
+        Ok(Admission {
+            permit: Permit {
+                app: self.app.clone(),
+                share: Share::Address(ip),
+            },
+            _ticket: ticket,
+            trial: None,
         })
     }
     async fn forward(&mut self, peer: SocketAddrV4, dst: Ipv4Addr, data: &[u8]) -> Result<()> {

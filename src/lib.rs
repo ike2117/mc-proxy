@@ -153,8 +153,8 @@ impl App {
             stop: CancellationToken::new(),
         }))
     }
-    pub async fn reload(&self) -> Result<()> {
-        let _reload = self.reload_lock.lock().await;
+    /// Loads the next state, and checks that it can replace the old one without a restart.
+    async fn load_next(&self, old: &RuntimeState) -> Result<RuntimeState> {
         let loading = RuntimeState::load(
             self.path.clone(),
             self.live.clone(),
@@ -166,11 +166,16 @@ impl App {
             result = loading => result?,
         };
         ensure!(!self.stop.is_cancelled(), "proxy stopping");
-        let old = self.state.load_full();
         if !next.config.same_listeners(&old.config) {
             tracing::warn!("listener changes require restart");
             anyhow::bail!("listener changes require restart")
         }
+        Ok(next)
+    }
+    pub async fn reload(&self) -> Result<()> {
+        let _reload = self.reload_lock.lock().await;
+        let old = self.state.load_full();
+        let next = self.load_next(&old).await?;
         let switched = old.config.dry_run != next.config.dry_run;
         // Listing live bans can take many seconds. When leaving live mode, wait for
         // it before blocking bans. Dry-run listings are immediate, so when entering
