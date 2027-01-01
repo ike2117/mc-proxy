@@ -1062,8 +1062,11 @@ fn check(name: &str) -> Vec<u8> {
 const PASSWORD: &str = "0123456789abcdefghijkl";
 /// The answer of a player to a check of the backend.
 fn signed(check: &[u8]) -> Vec<u8> {
+    signed_with(check, PASSWORD)
+}
+fn signed_with(check: &[u8], password: &str) -> Vec<u8> {
     let mut data = [&[1, 1, 0, 24], &check[4..20]].concat();
-    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, PASSWORD.as_bytes());
+    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, password.as_bytes());
     let mac = hmac::sign(&key, &data);
     data.extend([0, 8, 0, 20]);
     data.extend(mac.as_ref());
@@ -1082,7 +1085,14 @@ fn answer(status: &str, body: &str) -> Vec<u8> {
     format!("HTTP/1.1 {status}\r\ncontent-length: {size}\r\n\r\n{body}").into()
 }
 fn sdp(ufrag: &str) -> String {
-    format!("v=0\r\nm=application 9\r\na=ice-ufrag:{ufrag}\r\na=ice-pwd:{PASSWORD}\r\n")
+    sdp_with(ufrag, PASSWORD)
+}
+fn sdp_with(ufrag: &str, password: &str) -> String {
+    format!("v=0\r\nm=application 9\r\na=ice-ufrag:{ufrag}\r\na=ice-pwd:{password}\r\n")
+}
+/// What the mock Geyser signs its answers to a join with. Each join has its own.
+fn backend_password(server: &str) -> String {
+    format!("{server}{PASSWORD}")
 }
 /// A proxy whose Bedrock UDP route requires signaling, with a mock Geyser on both planes.
 struct Gate {
@@ -1127,7 +1137,7 @@ impl Gate {
         c.write_all(&offer).await?;
         let mut b = self.accept().await?;
         exact(&mut b, &offer).await?;
-        let reply = answer("200 OK", &sdp(server));
+        let reply = answer("200 OK", &sdp_with(server, &backend_password(server)));
         b.write_all(&reply).await?;
         exact(&mut c, &reply).await
     }
@@ -1807,7 +1817,15 @@ async fn a_new_join_on_the_same_port_gets_its_own_session() -> Result<()> {
     }
     let first = first.ok_or_else(|| anyhow::anyhow!("no session"))?;
     assert!(reaches(&g, first, &[23], &player).await?);
-    assert!(!reaches(&g, first, &success(&again), &player).await?);
+    // Nor do checks of someone else's join get in the way, with the same ID or the same name.
+    g.join("127.0.0.3", "evil", "clie").await?;
+    for forged in [check("evil:clie"), check("next:clie")] {
+        for _ in 0..8 {
+            assert_eq!(g.arrives(&player, &forged).await?, Some(first));
+        }
+    }
+    let accepted = signed_with(&again, &backend_password("next"));
+    assert!(!reaches(&g, first, &accepted, &player).await?);
     assert_eq!(g.sessions().await?, 0);
     // The client repeats the check, and the address that signaled this join pays.
     let second = g.arrives(&player, &again).await?;
@@ -1815,6 +1833,34 @@ async fn a_new_join_on_the_same_port_gets_its_own_session() -> Result<()> {
     let other = g.sender("127.0.0.9").await?;
     assert!(g.arrives(&other, &check("next:clie")).await?.is_none());
     assert!(g.arrives(&other, &check("serv:clie")).await?.is_some());
+    g.s.close().await
+}
+/// Someone with a join of their own reads the player's check and forges the player's address.
+#[tokio::test]
+async fn forged_checks_of_another_join_do_not_end_a_session() -> Result<()> {
+    let g = Gate::run(STRICT).await?;
+    g.join("127.0.0.1", "serv", "clie").await?;
+    g.join("127.0.0.2", "evil", "clie").await?;
+    let player = g.sender("127.0.0.9").await?;
+    let own = check("serv:clie");
+    let first = g.arrives(&player, &own).await?;
+    let relay = first.ok_or_else(|| anyhow::anyhow!("no session"))?;
+    // All of them have the transaction ID of the player's check, before and after it.
+    for forged in [check("evil:clie"), check("none:clie")] {
+        for _ in 0..8 {
+            assert_eq!(g.arrives(&player, &forged).await?, first);
+        }
+        let answer = signed_with(&own, &backend_password("serv"));
+        assert!(reaches(&g, relay, &answer, &player).await?);
+        assert_eq!(g.arrives(&player, &own).await?, first);
+        assert!(reaches(&g, relay, &answer, &player).await?);
+    }
+    // An answer without a signature or to a join that the proxy does not know changes nothing.
+    for answer in [success(&own), signed_with(&own, &backend_password("none"))] {
+        assert!(reaches(&g, relay, &answer, &player).await?);
+    }
+    assert_eq!(g.arrives(&player, &[23]).await?, first);
+    assert_eq!(g.sessions().await?, 1);
     g.s.close().await
 }
 #[tokio::test]

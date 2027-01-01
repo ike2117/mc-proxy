@@ -21,9 +21,8 @@ const ATTRIBUTE: usize = 4;
 /// The random number that ties a response to its request.
 pub type Transaction = [u8; 12];
 
-/// Returns the username of a well-formed request. Checks the form only. The client signs
-/// requests with the password of the server, which the proxy does not keep, so a forged one
-/// passes here and fails at the backend.
+/// Returns the username of a well-formed request. Checks the form only. A forged one passes
+/// here and fails at the backend, which verifies the signature.
 pub fn binding_request(data: &[u8]) -> Option<&[u8]> {
     let (header, mut rest) = data.split_at_checked(HEADER)?;
     let size = usize::from(u16::from_be_bytes([header[2], header[3]]));

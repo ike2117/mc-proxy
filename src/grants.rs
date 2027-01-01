@@ -19,6 +19,8 @@ struct Grant {
     owner: Ipv4Addr,
     order: u64,
     life: Mutex<Life>,
+    // What the backend signs its answers to this join with.
+    signer: Option<Arc<[u8]>>,
     roam: Roam,
 }
 impl Grant {
@@ -187,6 +189,7 @@ impl Grants {
                 sessions: 0,
                 until: Instant::now() + ttl(l),
             }),
+            signer: join.signer.as_deref().map(Into::into),
             roam: Roam::new(join.password.as_deref()),
         }));
     }
@@ -196,6 +199,13 @@ impl Grants {
         let grant = table.get(route, name)?;
         let valid = grant.valid(Instant::now());
         valid.then(|| Ticket::new(grant.clone(), ttl(l)))
+    }
+    /// Returns the password that the backend signs its answers to a valid join with. Does not
+    /// allocate either.
+    pub(crate) fn signer(&self, route: usize, name: &[u8]) -> Option<Arc<[u8]>> {
+        let table = self.0.lock();
+        let grant = table.get(route, name)?;
+        grant.signer.clone().filter(|_| grant.valid(Instant::now()))
     }
 }
 fn ttl(l: &Limits) -> Duration {
@@ -214,13 +224,16 @@ pub(crate) struct Join {
     name: Vec<u8>,
     // What the client signs its answers with. Grants nothing without a usable one.
     password: Option<Vec<u8>>,
+    // And the backend.
+    signer: Option<Vec<u8>>,
 }
 impl Join {
     pub(crate) fn new(offer: &[u8], answer: &[u8]) -> Option<Self> {
-        let password = value(offer, b"a=ice-pwd:", MIN_PASSWORD);
+        let password = |sdp| value(sdp, b"a=ice-pwd:", MIN_PASSWORD).map(Into::into);
         Some(Self {
             name: [ufrag(answer)?, ufrag(offer)?].join(&b':'),
-            password: password.map(Into::into),
+            password: password(offer),
+            signer: password(answer),
         })
     }
 }
@@ -260,6 +273,7 @@ mod tests {
         Join {
             name: name.into(),
             password: None,
+            signer: None,
         }
     }
     fn limits(total: usize, per_ip: usize) -> Limits {
@@ -274,11 +288,12 @@ mod tests {
     fn fragments() {
         for (password, usable) in [("abcdefghijklmnopqrst+/", true), ("short", false)] {
             let offer = format!("v=0\r\nm=1 9\r\na=ice-ufrag:clie\r\na=ice-pwd:{password}\r\n");
-            let answer = b"v=0\na=ice-ufrag:serv+/\na=ice-pwd:other\nm=application 9\n";
+            let answer = b"v=0\na=ice-ufrag:serv+/\na=ice-pwd:0123456789abcdefghijkl\nm=a 9\n";
             let join = Join::new(offer.as_bytes(), answer);
-            let got = join.map(|j| (j.name, j.password));
+            let got = join.map(|j| (j.name, j.password, j.signer));
             let expected = usable.then(|| password.into());
-            assert_eq!(got, Some((b"serv+/:clie".to_vec(), expected)));
+            let signer = Some(b"0123456789abcdefghijkl".to_vec());
+            assert_eq!(got, Some((b"serv+/:clie".to_vec(), expected, signer)));
         }
         // The first media section wins over the session, and later sections do not count.
         let sdp = b"a=ice-ufrag:aaaa\nm=1\na=ice-ufrag:bbbb\nm=2\na=ice-ufrag:cccc";

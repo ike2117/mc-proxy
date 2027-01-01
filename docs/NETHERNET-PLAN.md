@@ -160,8 +160,26 @@ Another review, by reading, had five findings. They were checked on 2026-12-31 a
 | Address changed twice | Resumed after 6 and 3 seconds | Resumed after at most 3 seconds |
 | Address changed twice, then back to the second one | Resumed | Resumed |
 
-**Not covered:** a new join that Geyser accepts but that has no grant anymore, for example because the table was full, cannot open a session and has to signal again. Someone who can read a player's checks and forge their address can still end the session by using one transaction ID for both joins. It opens again with the player's next check, about 5 seconds later.
+**Not covered:** a new join that Geyser accepts but that has no grant anymore, for example because the table was full, cannot open a session and has to signal again (since [Forged Joins](#forged-joins) it stays on the old session). See [Forged Joins](#forged-joins) for what forged checks could still do at this point.
 
+### Forged Joins
+
+The fourth review left this open: the proxy ended a session when Geyser answered a transaction ID that only a check of another join had used lately. Someone who could read a player's checks and forge the player's address could copy the ID of each check into several checks with another name. These pushed the player's own check out of the four that the proxy remembered, and Geyser's answer to the player then counted as an answer to the other join.
+
+Geyser signs each answer with the server's ICE password of the join that it answers, and every join has its own. The proxy reads that password from the SDP answer, and now ends a session only for an answer signed with the password of another join. In libjuice (`conn_mux.c`), a client address belongs to one connection until that one is gone, so no other join gets an answer there while the player is in game.
+
+Checked on 2026-12-31 with the same versions and client, before and after the change. The forger sent eight checks with its own valid join and the copied ID after each check of the player.
+
+| Live check | Before | After |
+| --- | --- | --- |
+| Forged checks against a player in game | Disconnected after 23 seconds | Stayed in game, longest pause 0.1 seconds |
+| Left, joined again from the same port during the forged checks, then the port changed | Could not join | Joined. Resumed 6 seconds after the change |
+| The same without forged checks | Resumed after 6 seconds | Resumed after 3 seconds |
+| Address changed twice | Resumed after 6 and 3 seconds | Resumed after 6 and 3 seconds |
+
+**What an attacker would still need:** to end a session this way, an answer with the other join's signature has to arrive from the backend's address at the port that the proxy uses for this session. Replayed checks, forged client addresses and passwords read from the plain HTTP signaling do not produce one. It takes either control of the path between the proxy and the backend, or a player whose connection Geyser has already dropped. The other attacks in [README.md](../README.md#what-an-attacker-can-still-do) remain. Among them, someone who has read the join's password can take over the game once the player's address falls silent or leaves a check unanswered.
+
+**Limit:** the proxy remembers four other joins per session. Someone with at least four valid joins of their own who keeps forging the player's address can push out the player's new join after a quick rejoin. It then stays on the old session, with the old grant and accounting, and cannot follow a change of address until one answer gets through.
 ---
 
 ## Fact vs. Assumption Separation

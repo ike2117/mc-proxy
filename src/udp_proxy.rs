@@ -199,28 +199,26 @@ struct Trial {
     checks: [Option<stun::Transaction>; 4],
     until: Instant,
 }
-/// The latest checks that a client sent through a session, and whether each was for another
-/// join. A new join may come from the address and port of an earlier one. Geyser drops its
-/// checks until the earlier connection is gone, so an answer to one shows that the session has
-/// to make way. The check alone does not, because its source may be forged.
+/// The latest other joins with a check that came through a session, by the password that the
+/// backend signs its answers to them with. A new join may come from the address and port of an
+/// earlier one. Geyser drops its checks until the earlier connection is gone, so an answer to
+/// one shows that the session has to make way. The check alone does not, because its source may
+/// be forged. Nor does its transaction ID in an answer, because a forged check can have the same
+/// one as a check of this join. The signature tells whose check the backend has answered.
 #[derive(Default)]
-struct Joins([Option<(stun::Transaction, bool)>; 4]);
+struct Joins([Option<Arc<[u8]>>; 4]);
 impl Joins {
-    fn sent(&mut self, name: &[u8], data: &[u8]) {
-        let (Some(check), Some(user)) = (stun::requested(data), stun::binding_request(data)) else {
-            return;
-        };
-        self.0.rotate_right(1);
-        self.0[0] = Some((check, user != name));
+    /// Each join takes one place, however many checks it sends.
+    fn sent(&mut self, signer: Arc<[u8]>) {
+        if !self.0.iter().flatten().any(|s| *s == signer) {
+            self.0.rotate_right(1);
+            self.0[0] = Some(signer);
+        }
     }
-    /// Whether the datagram from the backend accepts another join. The client picks the
-    /// transaction IDs, so one that a check of this join has used too does not count.
+    /// Whether the datagram from the backend accepts another join.
     fn replaced(&self, data: &[u8]) -> bool {
-        let Some(answer) = stun::confirmed(data) else {
-            return false;
-        };
-        let same = |other| self.0.contains(&Some((answer, other)));
-        same(true) && !same(false)
+        let mut signers = self.0.iter().flatten();
+        stun::confirmed(data).is_some() && signers.any(|s| stun::signed(data, s))
     }
 }
 /// What a session holds while it exists.
@@ -290,6 +288,12 @@ fn join_name(r: &Udp, data: &[u8]) -> Option<Box<[u8]>> {
     r.require_signaling.as_ref()?;
     stun::binding_request(data).map(Into::into)
 }
+/// The index of the signaling route that a UDP route requires.
+fn signaling_route(s: &RuntimeState, r: &Udp) -> Option<usize> {
+    let wanted = r.require_signaling.as_ref()?;
+    let mut routes = s.config.signaling_routes.iter();
+    routes.position(|x| x.name == *wanted)
+}
 fn allowed(app: &App, r: &Udp, ip: Ipv4Addr) -> bool {
     let s = app.state.load();
     if s.allowed(ip) {
@@ -351,14 +355,26 @@ impl Session {
             }
         }
     }
-    async fn send(&self, data: &[u8], first: bool) -> Result<()> {
+    /// Notes a check for another join that may open a session of its own.
+    fn note(&self, app: &App, data: &[u8]) {
+        let (Some(name), Some(user)) = (&self.name, stun::binding_request(data)) else {
+            return;
+        };
+        if user == &name[..] {
+            return;
+        }
+        let route = signaling_route(&app.state.load(), &self.route);
+        let signer = route.and_then(|r| app.grants.signer(r, user));
+        if let Some(signer) = signer {
+            self.joins.lock().sent(signer);
+        }
+    }
+    async fn send(&self, app: &App, data: &[u8], first: bool) -> Result<()> {
         ensure!(data.len() <= 2048);
         if !self.admission.lock().sent(data) {
             return Ok(());
         }
-        if let Some(name) = &self.name {
-            self.joins.lock().sent(name, data);
-        }
+        self.note(app, data);
         let mut packet = [0; 2076];
         let payload =
             if self.route.proxy_protocol && (first || self.route.proxy_protocol_per_packet) {
@@ -446,13 +462,10 @@ impl Listener {
             &[]
         };
         let l = &s.config.limits;
-        let Some(wanted) = &r.require_signaling else {
+        if r.require_signaling.is_none() {
             return Ok((self.charge(ip, l)?, None));
-        };
-        let mut routes = s.config.signaling_routes.iter();
-        let route = routes
-            .position(|x| x.name == *wanted)
-            .ok_or("signaling_grant")?;
+        }
+        let route = signaling_route(s, r).ok_or("signaling_grant")?;
         // The source of a datagram can be forged, so the address that signaled pays.
         if let Some(ticket) = self.app.grants.find(route, name, l) {
             return Ok((self.charge(ticket.owner(), l)?, Some(ticket)));
@@ -520,9 +533,10 @@ impl Listener {
         }
         let moved = |t: &Ticket| t.roam().sent(s.id, path, data);
         let Some(id) = s.ticket.as_ref().and_then(moved) else {
-            return Some(s.send(data, false).await);
+            return Some(s.send(&self.app, data, false).await);
         };
-        Some(self.follow(path, id)?.send(data, false).await)
+        let s = self.follow(path, id)?;
+        Some(s.send(&self.app, data, false).await)
     }
     async fn forward(&mut self, path: Path, data: &[u8]) -> Result<()> {
         let state = self.app.state.load_full();
@@ -563,7 +577,7 @@ impl Listener {
             ticket,
         };
         self.opened += 1;
-        session.send(data, true).await?;
+        session.send(&self.app, data, true).await?;
         session.ticket.iter_mut().for_each(Ticket::opened);
         let session = Arc::new(session);
         let previous = self.sessions.insert(path, session.clone());
@@ -775,19 +789,19 @@ mod tests {
     }
     #[test]
     fn only_an_answer_to_another_join_replaces_a_session() {
-        let request = |name: &[u8; 9], id| {
-            let name = [&[0, 6, 0, 9], &name[..], &[0; 3]].concat();
-            [&message(0, 40, id), &name[..], &[0, 8, 0, 20], &[0; 20]].concat()
-        };
-        let own = b"serv:clie";
+        let (next, own) = (PASSWORD, b"another password 012345");
         let mut joins = Joins::default();
-        joins.sent(own, &request(own, 1));
-        joins.sent(own, &request(b"next:clie", 2));
-        assert!(!joins.replaced(&message(1, 0, 1)) && joins.replaced(&message(1, 0, 2)));
-        // Neither an unknown answer nor a request counts, nor an ID that both have used.
-        assert!(!joins.replaced(&message(1, 0, 3)) && !joins.replaced(&message(0, 0, 2)));
-        joins.sent(own, &request(own, 2));
-        assert!(!joins.replaced(&message(1, 0, 2)));
+        assert!(!joins.replaced(&signed(1, next)));
+        joins.sent(next.into());
+        // Neither a request, nor an answer without a signature or to a check of this join.
+        for data in [message(0, 0, 1), message(1, 0, 1), signed(1, own)] {
+            assert!(!joins.replaced(&data));
+        }
+        // Checks of a few others do not crowd it out, however many there are.
+        for i in 0..99u8 {
+            joins.sent([i % 3; 22][..].into());
+        }
+        assert!(joins.replaced(&signed(1, next)));
     }
     #[tokio::test]
     async fn a_session_that_a_reload_ends_does_not_trade_places() -> Result<()> {
