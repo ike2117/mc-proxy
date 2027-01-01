@@ -173,9 +173,9 @@ packages:
 
 runcmd:
   - [systemctl, enable, --now, docker]
-  - [/usr/local/sbin/mc-proxy-setup]
-
-# Runs last. Reboots only if the upgrades ask for it.
-power_state:
-  mode: reboot
-  condition: test -f /var/run/reboot-required
+  # Then reboot if the upgrades ask for it, and keep the exit status of the setup.
+  - |
+    /usr/local/sbin/mc-proxy-setup
+    status=$?
+    if [ -f /var/run/reboot-required ]; then shutdown -r +1; fi
+    exit $status
