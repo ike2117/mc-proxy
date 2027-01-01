@@ -17,7 +17,8 @@ write_files:
       PROXY_PROTOCOL="true"
       ENABLE_BEDROCK="true"
       ENABLE_VOICE="true"
-      # The port that sshd listens on. ufw allows it. A wrong value locks you out.
+      # The port that sshd listens on. ufw rate-limits it: an address is blocked after 6
+      # connections in 30 seconds. A wrong value locks you out.
       SSH_PORT="22"
 
   - path: /usr/local/sbin/mc-proxy-setup
@@ -36,7 +37,7 @@ write_files:
       esac
 
       # Firewall. SSH first, so that enabling ufw cannot cut the session.
-      ufw allow "$SSH_PORT/tcp"
+      ufw limit "$SSH_PORT/tcp"
       ufw allow 25565/tcp
       ufw allow 51820/udp
       if [ "$ENABLE_BEDROCK" = true ]; then ufw allow 19132/tcp; ufw allow 19132/udp; fi
