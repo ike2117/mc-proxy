@@ -119,6 +119,9 @@ impl Config {
             c.listen_addr.port() > 0 && !c.admin_socket.as_os_str().is_empty(),
             "invalid listener"
         );
+        // Neither the proxy nor its commands could open it.
+        std::os::unix::net::SocketAddr::from_pathname(&c.admin_socket)
+            .context("admin_socket must be a path of at most 107 bytes")?;
         ensure!(
             c.metrics_addr
                 .is_none_or(|a| a.ip().is_loopback() && a.port() != 0),
@@ -417,6 +420,23 @@ mod tests {
         let wildcard = std::net::TcpListener::bind("0.0.0.0:0")?;
         let port = wildcard.local_addr()?.port();
         assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn admin_socket_must_fit_a_unix_address() -> Result<()> {
+        let parse = |path: &str| Config::parse(&format!("admin_socket=\"{path}\"\n{BASE}"));
+        let dir = tempfile::tempdir()?;
+        let path = |n: usize| format!("{:x<n$}", format!("{}/", dir.path().display()));
+        for bad in [&path(108), "/run/a\\u0000b"] {
+            let e = parse(bad).err().context("accepted")?.to_string();
+            assert!(e.contains("admin_socket"), "{e}");
+        }
+        // The kernel agrees about the longest one.
+        let longest = parse(&path(107))?.admin_socket;
+        assert_eq!(longest.as_os_str().len(), 107);
+        std::os::unix::net::UnixListener::bind(&longest)?;
+        assert!(std::os::unix::net::UnixListener::bind(path(108)).is_err());
         Ok(())
     }
 

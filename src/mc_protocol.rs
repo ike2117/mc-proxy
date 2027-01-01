@@ -36,6 +36,24 @@ fn string<'a>(input: &mut &'a [u8]) -> Parsed<&'a str> {
     *input = rest;
     std::str::from_utf8(s).map_err(|_| BAD)
 }
+/// The length, ID and text length of a status response, which the client limits to 3, 1 and 3 bytes.
+pub const STATUS_HEAD: usize = 7;
+/// Where a status response ends that starts with these bytes. `head` may hold more than that.
+pub fn status_end(head: &[u8]) -> Parsed<u64> {
+    let mut data = head;
+    let frame = varint(&mut data)?;
+    let start = head.len() - data.len();
+    if start > 3 {
+        return Err(BAD);
+    }
+    let id = varint(&mut data)?;
+    let text = varint(&mut data)?;
+    let end = i64::from(frame) + start as i64;
+    if id != 0 || text <= 0 || end != i64::from(text) + (head.len() - data.len()) as i64 {
+        return Err(BAD);
+    }
+    u64::try_from(end).map_err(|_| BAD)
+}
 pub struct Frame<const N: usize> {
     bytes: [u8; N],
     start: usize,
@@ -163,5 +181,36 @@ impl Frame<261> {
             return Err(Violation("username", 1800));
         }
         Ok(Some(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_status_response_ends_where_both_lengths_say() {
+        let end = |head: &[u8]| status_end(head).ok();
+        assert_eq!(end(&[4, 0, 2, b'{', b'}']), Some(5));
+        // More may follow, and a long text has longer lengths.
+        assert_eq!(end(&[4, 0, 2, b'{', b'}', 9, 1]), Some(5));
+        assert_eq!(end(&[0x83, 2, 0, 0x80, 2, b'{', b'"']), Some(261));
+        assert_eq!(end(&[0x84, 0x80, 0, 0, 2, b'{', b'}']), Some(7));
+        for bad in [
+            &[][..],
+            &[4],
+            &[4, 0],
+            &[0x83, 2, 0, 0x80],
+            &[1, 0],
+            &[2, 0, 0],
+            &[4, 1, 2, b'{', b'}'],
+            &[5, 0, 2, b'{', b'}'],
+            &[0xff, 0xff, 0xff, 0xff, 0x0f, 0, 2],
+            // The client reads at most 3 bytes of the frame length.
+            &[0x84, 0x80, 0x80, 0, 0, 2, b'{', b'}'],
+            &[4, 0, 0xff, 0xff, 0xff, 0xff, 0x0f],
+            b"HTTP/1.",
+        ] {
+            assert_eq!(end(bad), None, "{bad:?}");
+        }
     }
 }

@@ -104,7 +104,7 @@ Allowlisted addresses are never banned, and in dry-run mode nobody is. Then the 
 | `signaling_http` | A request with faulty or ambiguous HTTP | none |
 | `signaling_idle`, `signaling_closed` | Nothing sent, or closed early | none |
 
-**When the backend is down**, the Java client gets no answer to its server list request, and then tries the ping of Minecraft 1.6. The proxy does not ban that. Each valid request without an answer excuses one such ping from the same address within 45 seconds, and so does each connection that the proxy closed for lack of room. Without such a request before it, the old ping is banned as always.
+**When the backend is down**, the Java client gets no answer to its server list request, and then tries the ping of Minecraft 1.6. The proxy does not ban that. Each valid request without a complete answer excuses one such ping from the same address within 45 seconds, and so does each connection that the proxy closed for lack of room. Without such a request before it, the old ping is banned as always.
 
 UDP packets and plain SYN packets never lead to a ban, because their source can be forged.
 
@@ -210,6 +210,7 @@ Use `docker compose logs mc-proxy`, or `docker compose run --rm mc-proxy check` 
 | `admin socket ...: admin socket in use` | Another mc-proxy is running with this socket. |
 | `config ...: Permission denied`, or the same for a database or `blocklist` | Make the file readable: `chmod 644`. |
 | `config ...: line N: ...` | Fix that line. `unknown field` is a typing mistake or an option of another version. |
+| `admin_socket must be a path of at most 107 bytes` | Linux allows no longer path for a socket. Choose a shorter one. |
 | `missing TCP route` | Add a hostname under `routes`. |
 | `require_signaling needs ...` | The name must match exactly one signaling route, and the UDP route needs `validate_stun = true`. |
 | `duplicate TCP bind` or `duplicate UDP bind` | Two listeners in the config use the same port on the same address. `0.0.0.0` covers every address. |

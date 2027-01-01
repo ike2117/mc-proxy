@@ -545,6 +545,8 @@ fn status() -> Vec<u8> {
     raw.extend([1, 0]);
     raw
 }
+/// A complete status response.
+const ANSWER: &[u8] = b"\x0a\0\x08{\"a\":11}";
 #[tokio::test]
 async fn an_outage_does_not_ban_players_for_the_fallback_ping() -> Result<()> {
     for accepts in [false, true] {
@@ -588,8 +590,12 @@ async fn a_fallback_ping_is_expected_only_without_an_answer() -> Result<()> {
     // After an answer, and after a failed login, the old ping is an offense.
     let s = Server::run("").await?;
     let (mut c, mut b) = s.accept(&status(), &s.backend).await?;
-    b.write_all(b"ok").await?;
-    assert_eq!(timeout(WAIT, c.read_u16()).await??, 0x6f6b);
+    for part in [&ANSWER[..1], &ANSWER[1..]] {
+        b.write_all(part).await?;
+        let mut out = vec![0; part.len()];
+        timeout(WAIT, c.read_exact(&mut out)).await??;
+        assert_eq!(out, part);
+    }
     drop(c);
     // The proxy closes its side once it is done with both.
     assert_eq!(timeout(WAIT, b.read(&mut [0])).await??, 0);
@@ -598,6 +604,31 @@ async fn a_fallback_ping_is_expected_only_without_an_answer() -> Result<()> {
     drop(s.login().await?);
     s.denied(FALLBACK, true).await?;
     s.close().await
+}
+#[tokio::test]
+async fn a_bad_answer_does_not_ban_players_for_the_fallback_ping() -> Result<()> {
+    // Cut off, or with a frame length that the client rejects.
+    for answer in [
+        &ANSWER[..1],
+        &ANSWER[..2],
+        &ANSWER[..3],
+        &ANSWER[..ANSWER.len() - 1],
+        b"\x84\x80\x80\0\0\x02{}",
+    ] {
+        let s = Server::run("").await?;
+        let (mut c, mut b) = s.accept(&status(), &s.backend).await?;
+        b.write_all(answer).await?;
+        drop(b);
+        let mut out = vec![];
+        timeout(WAIT, c.read_to_end(&mut out)).await??;
+        assert_eq!(out, answer);
+        drop(c);
+        active_tcp(&s, 0).await?;
+        s.denied(FALLBACK, false).await?;
+        s.denied(FALLBACK, true).await?;
+        s.close().await?;
+    }
+    Ok(())
 }
 async fn active_tcp(s: &Server, n: usize) -> Result<()> {
     for _ in 0..200 {

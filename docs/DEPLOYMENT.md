@@ -33,7 +33,7 @@ Later: [Upgrade](#upgrade) · [Remove](#remove) · [Run without Docker](#run-wit
 
 * Linux with nftables. Development and tests used kernel 6.12 on AMD64. The ARM64 image builds, but its binary has never been run.
 * A public IPv4 address. On a cloud host behind NAT, the public address may not be on the interface. That is fine.
-* Docker with the Compose plugin, and Git. The image is built on the host, which downloads more than 1 GB of build tools.
+* Docker with the Compose plugin, and Git. Docker must run as root. Rootless Docker is not supported with enforcement (`dry_run = false`), because `NET_ADMIN` in its containers does not cover the network of the host, so the proxy cannot manage nftables there. The image is built on the host, which downloads more than 1 GB of build tools.
 * `wireguard-tools`, if the backend is on another machine.
 * No other mc-proxy in the same network namespace. The proxy owns the whole nftables table `inet mc_stealth_proxy`.
 
@@ -232,7 +232,7 @@ chmod 644 config/config.toml
 
 * **`run/` must belong to root.** The proxy creates its admin socket and the stored blocklists there. Keep it at mode 700, because anyone who can write there can control the proxy.
 * **The config, databases and lists must be readable by everyone or owned by root.** The container runs as root, but without the right to ignore file permissions. To your own files it is just another user. `geoipupdate` may write its files with mode 600 or 640, so run `chmod 644 config/geoip/*.mmdb` after an update.
-* With rootless Docker or `userns-remap`, root in the container is another user on the host. Give `run/` to that user instead.
+* **If the Docker daemon uses `userns-remap`**, it refuses the host network for a remapped container. Add `userns_mode: host` to the service in the override file. Root in the container is then root on the host, so `run/` belongs to root as above. This setup has not been tested.
 
 An error at startup names the file.
 
@@ -290,7 +290,7 @@ If something fails, see [troubleshooting](OPERATIONS.md#troubleshooting).
 
 ## 11. Turn on enforcement
 
-Leave dry-run mode on for a while, for example a day, and look at the `TCP denied` entries. Every address in them would have been banned. When none of them is a player, set `dry_run = false` in `config/config.toml` and reload:
+Leave dry-run mode on for a while, for example a day, and look at the `TCP denied` entries. Not every entry stands for a ban. Look up the `reason` in the [table](OPERATIONS.md#reasons-and-bans): some never lead to one, such as `legacy_fallback` and `name_rate`, and `concurrent` only does when it repeats. Allowlisted addresses are never banned either. When no player would have been banned, set `dry_run = false` in `config/config.toml` and reload:
 
 ```sh
 docker compose exec mc-proxy mc-proxy reload

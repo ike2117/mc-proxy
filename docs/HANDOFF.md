@@ -42,7 +42,7 @@ edition = "2021"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["rt", "io"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 toml = "0.8"
@@ -144,7 +144,7 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 ## 7. Minecraft L7 Inspection & Modded Compatibility
 
 * **Inspection Boundary:** Inspect the initial **Handshake packet** (`packet_id == 0x00`) and the **first post-handshake packet** (pre-encryption). Do not MITM or decrypt post-login traffic.
-* **Legacy Ping (`0xFE`):** Distinguish legacy pings from valid modern Handshake lengths of 254, 382 and 510 bytes under the same handshake deadline. If a legacy ping is detected and `drop_legacy_ping == true`, silently drop + ban. With the flag disabled, close unsupported legacy pings without banning. The vanilla client (checked in the bytecode of 1.8.9 to 26.4.1) sends `FE 01 FA` on a new connection whenever a status connection ends without a status response, also after its own read timeout of 30 seconds. So every valid status request excuses one legacy ping from its address for 45 seconds, which is taken back at the end of a connection that the backend has answered, and so does a connection that is dropped for lack of capacity. Note it before the client can see the failure. The table is an LRU of `max_ratelimit_entries` addresses with at most `status_burst` pings each. Only `FE`, `FE 01` and `FE 01 FA` are legacy pings. Any other `0xFE` prefix goes through normal frame validation and its bans.
+* **Legacy Ping (`0xFE`):** Distinguish legacy pings from valid modern Handshake lengths of 254, 382 and 510 bytes under the same handshake deadline. If a legacy ping is detected and `drop_legacy_ping == true`, silently drop + ban. With the flag disabled, close unsupported legacy pings without banning. The vanilla client (checked in the bytecode of 1.8.9 to 26.4.1) sends `FE 01 FA` on a new connection whenever a status connection ends without a status response, also after its own read timeout of 30 seconds. So every valid status request excuses one legacy ping from its address for 45 seconds, which is taken back at the end of a connection that carried a complete status response (valid lengths, the first in at most 3 bytes, and packet ID, tracked without buffering more than its first 7 bytes), and so does a connection that is dropped for lack of capacity. Note it before the client can see the failure. The table is an LRU of `max_ratelimit_entries` addresses with at most `status_burst` pings each, also right after a reload lowers it. An answer takes back only its own ping, or one left over if another client has used that, and nothing if its own made room for newer ones. Only `FE`, `FE 01` and `FE 01 FA` are legacy pings. Any other `0xFE` prefix goes through normal frame validation and its bans.
 * **VarInt Framing:** Read length-prefixed VarInt (max 5 bytes). If declared length > `max_handshake_bytes` (default `512`) or VarInt is malformed, silently drop + ban.
 * **Valid `next_state`:** Accept `1` (Status), `2` (Login), and `3` (Transfer, MC 1.20.5+). Any other value -> silently drop + ban.
 * **Protocol Version Range Filtering:** Each route (and `default_backend`) supports an optional `allowed_protocol_range = [min, max]`. If configured and the handshake's `protocol_version` falls outside `[min, max]`, silently drop + ban.

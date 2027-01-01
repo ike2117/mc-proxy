@@ -36,7 +36,7 @@ In the file, top-level options must come before the first `[section]`.
 | Option | Type | Default | Sample | Meaning, and when to change it |
 | --- | --- | --- | --- | --- |
 | `listen_addr` | address | required | `"0.0.0.0:25565"` | Where Java players connect. Use a specific address to leave the port free on the others. The firewall rules follow it. |
-| `admin_socket` | path | `"/run/mc-proxy/mc-proxy.sock"` | same | Socket for the admin commands. Downloaded blocklists are stored next to it, in `<admin_socket>.feeds`. Change it only outside Docker. |
+| `admin_socket` | path | `"/run/mc-proxy/mc-proxy.sock"` | same | Socket for the admin commands, at most 107 bytes. Downloaded blocklists are stored next to it, in `<admin_socket>.feeds`. Change it only outside Docker. |
 | `metrics_addr` | address | none | `"127.0.0.1:9090"` | Prometheus metrics at `/metrics`. Off without it. Only loopback addresses are accepted. |
 | `dry_run` | boolean | `false` | same | `true` bans nobody and leaves nftables alone. Bad connections are still closed and logged. Kernel rate limits and external blocklists do not apply. Use it to try out a config. Switching it clears all bans. |
 | `strict_hostname` | boolean | `true` | same | Only hostnames under `routes` are accepted, and any other is banned. `false` sends them to `default_backend`, so scanners get an answer. Keep `true` to stay hidden. |

@@ -1,7 +1,7 @@
 use crate::ratelimit::Capacity;
 use crate::{
     config::{Backend, Limits},
-    mc_protocol::Frame,
+    mc_protocol::{status_end, Frame, STATUS_HEAD},
     ppv2, signaling, App, RuntimeState,
 };
 use anyhow::{anyhow, Result};
@@ -18,6 +18,7 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout, Instant},
 };
+use tokio_util::io::InspectReader;
 
 /// A backend that is down is logged at most this often, however many players try.
 const OUTAGE_INTERVAL: Duration = Duration::from_secs(60);
@@ -146,7 +147,7 @@ async fn inspect<'a>(
     )
     .await
     .map_err(|violation| {
-        if violation.0 == "legacy" && app.rates.lock().take_fallback(ip) {
+        if violation.0 == "legacy" && app.rates.lock().take_fallback(l, ip) {
             return Violation("legacy_fallback", 0);
         }
         violation
@@ -222,6 +223,22 @@ pub(crate) async fn header(
     server.write_all(&ppv2::header(peer, local, false)).await?;
     Ok(())
 }
+/// Copies in both directions until both are done. Returns whether the backend has sent a complete
+/// status response, and keeps only its first bytes to tell.
+async fn relay(client: &mut TcpStream, server: &mut TcpStream) -> Result<bool> {
+    let mut head = [0; STATUS_HEAD];
+    let mut used = 0;
+    let (reader, writer) = server.split();
+    let reader = InspectReader::new(reader, |bytes: &[u8]| {
+        let n = bytes.len().min(STATUS_HEAD - used);
+        head[used..used + n].copy_from_slice(&bytes[..n]);
+        used += n;
+    });
+    let mut server = tokio::io::join(reader, writer);
+    let (_, sent) = copy_bidirectional(client, &mut server).await?;
+    debug_assert!(used as u64 <= sent);
+    Ok(status_end(&head[..used]).is_ok_and(|end| end <= sent))
+}
 async fn handle(app: Arc<App>, mut client: TcpStream, peer: SocketAddrV4) -> Result<()> {
     let s = app.state.load_full();
     let ip = *peer.ip();
@@ -236,10 +253,8 @@ async fn handle(app: Arc<App>, mut client: TcpStream, peer: SocketAddrV4) -> Res
         }
     };
     let (backend, status) = (packets.route, packets.status);
-    if status {
-        // Before the client can see that the backend does not answer.
-        app.rates.lock().expect_fallback(&s.config.limits, ip);
-    }
+    // Before the client can see that the backend does not answer.
+    let fallback = status.then(|| app.rates.lock().expect_fallback(&s.config.limits, ip));
     let mut server = connect(&app, backend.target, &s.config.limits, &client).await?;
     let Ok(_active) = app.active.acquire(ip, 65536, 65536) else {
         return Ok(());
@@ -258,9 +273,9 @@ async fn handle(app: Arc<App>, mut client: TcpStream, peer: SocketAddrV4) -> Res
     server.write_all(packets.first.raw()).await?;
     server.write_all(packets.second.raw()).await?;
     drop(s);
-    let (_, answered) = copy_bidirectional(&mut client, &mut server).await?;
-    if status && answered > 0 {
-        app.rates.lock().take_fallback(ip);
+    let answered = relay(&mut client, &mut server).await?;
+    if let (Some(until), true) = (fallback, answered) {
+        app.rates.lock().revoke_fallback(ip, until);
     }
     Ok(())
 }
