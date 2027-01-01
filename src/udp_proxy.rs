@@ -64,13 +64,19 @@ enum Share {
     Address(Ipv4Addr),
     // A join from before a restart, by the backend's ICE name. Nothing proves which address
     // it came from, so it counts against none.
-    Resumed(Box<[u8]>),
+    Resumed {
+        // The index of the UDP route. Each has its own backend and window.
+        route: usize,
+        server: Box<[u8]>,
+        // The backend has answered a check of this session.
+        confirmed: bool,
+    },
 }
 #[derive(Default)]
 struct Resumed {
     sessions: usize,
-    // The backend has answered a check of this join.
-    proven: bool,
+    // How many of them the backend has confirmed.
+    confirmed: usize,
 }
 #[derive(Default)]
 struct Usage {
@@ -78,7 +84,8 @@ struct Usage {
     addresses: HashMap<Ipv4Addr, usize>,
     // Sessions of all resumed joins, trials included.
     resuming: usize,
-    resumed: HashMap<Box<[u8]>, Resumed>,
+    // By UDP route, and then by the backend's ICE name.
+    resumed: HashMap<usize, HashMap<Box<[u8]>, Resumed>>,
 }
 impl Usage {
     fn add(&mut self, ip: Ipv4Addr, l: &Limits) -> bool {
@@ -90,11 +97,17 @@ impl Usage {
         self.total += 1;
         true
     }
-    /// Adds a trial session. Once the window has closed, only a join that has already resumed
-    /// may open another. An error names the metric to count.
-    fn resume(&mut self, server: &[u8], window: bool, l: &Limits) -> Result<(), &'static str> {
-        let known = self.resumed.get(server);
-        if !window && !known.is_some_and(|r| r.proven) {
+    /// Adds a trial session. Once the window has closed, only a join with a confirmed
+    /// session may open another. An error names the metric to count.
+    fn resume(
+        &mut self,
+        route: usize,
+        server: &[u8],
+        window: bool,
+        l: &Limits,
+    ) -> Result<(), &'static str> {
+        let known = self.resumed.get(&route).and_then(|m| m.get(server));
+        if !window && !known.is_some_and(|r| r.confirmed > 0) {
             return Err("signaling_grant");
         }
         // Trials and resumed joins together get a quarter of the table, and joins that the
@@ -105,10 +118,27 @@ impl Usage {
         {
             return Err("udp_limit");
         }
-        self.resumed.entry(server.into()).or_default().sessions += 1;
+        let joins = self.resumed.entry(route).or_default();
+        joins.entry(server.into()).or_default().sessions += 1;
         self.resuming += 1;
         self.total += 1;
         Ok(())
+    }
+    /// Notes that the backend has verified a resumed session.
+    fn confirm(&mut self, share: &mut Share) {
+        let Share::Resumed {
+            route,
+            server,
+            confirmed: confirmed @ false,
+        } = share
+        else {
+            return;
+        };
+        let joins = self.resumed.get_mut(route);
+        if let Some(r) = joins.and_then(|m| m.get_mut(server)) {
+            r.confirmed += 1;
+            *confirmed = true;
+        }
     }
     fn remove(&mut self, share: &Share) {
         debug_assert!(self.total > 0);
@@ -122,12 +152,20 @@ impl Usage {
                     }
                 }
             }
-            Share::Resumed(server) => {
+            Share::Resumed {
+                route,
+                server,
+                confirmed,
+            } => {
                 self.resuming -= 1;
-                if let Some(r) = self.resumed.get_mut(server) {
+                let Some(joins) = self.resumed.get_mut(route) else {
+                    return;
+                };
+                if let Some(r) = joins.get_mut(server) {
                     r.sessions -= 1;
+                    r.confirmed -= usize::from(*confirmed);
                     if r.sessions == 0 {
-                        self.resumed.remove(server);
+                        joins.remove(server);
                     }
                 }
             }
@@ -151,31 +189,35 @@ impl Drop for Permit {
         self.app.udp.0.lock().remove(&self.share);
     }
 }
+/// A session that the backend has not confirmed yet.
+struct Trial {
+    // The full username of its checks.
+    name: Box<[u8]>,
+    // The latest checks passed on. Clients may send more than one before the first answer.
+    checks: [Option<stun::Transaction>; 4],
+}
 /// What a session holds while it exists.
 struct Admission {
     permit: Permit,
     // Keeps the join valid. Resumed sessions have none.
     _ticket: Option<Ticket>,
-    // The latest checks passed on, until the backend confirms the session. Clients may send
-    // more than one before the first answer.
-    trial: Option<[Option<stun::Transaction>; 4]>,
+    trial: Option<Trial>,
 }
 impl Admission {
-    /// Decides whether to pass on a datagram. A trial carries only checks of its own join.
-    /// Otherwise a client could have the backend answer a check of another join, with a
-    /// transaction ID it chose, and so confirm a made-up one.
+    /// Decides whether to pass on a datagram. A trial carries only checks with its own full
+    /// username. Otherwise a client could have the backend answer a check of another join, with
+    /// a transaction ID it chose, and so confirm a made-up one. Both names count: with only the
+    /// backend's, a player who has just joined could resume under a made-up client name, and
+    /// the session would not count against their address.
     fn sent(&mut self, data: &[u8]) -> bool {
-        let Some(checks) = &mut self.trial else {
+        let Some(trial) = &mut self.trial else {
             return true;
         };
-        let Share::Resumed(own) = &self.permit.share else {
-            return false;
-        };
-        if stun::binding_request(data).map(stun::server_name) != Some(own) {
+        if stun::binding_request(data) != Some(&trial.name) {
             return false;
         }
-        checks.rotate_right(1);
-        checks[0] = stun::requested(data);
+        trial.checks.rotate_right(1);
+        trial.checks[0] = stun::requested(data);
         true
     }
     /// Decides whether to pass on a datagram from the backend. An answer to one of its checks
@@ -186,18 +228,15 @@ impl Admission {
     /// The answer does not prove the player's address. Anyone in the game can send a valid
     /// check from a forged one.
     fn received(&mut self, data: &[u8]) -> bool {
-        let Some(checks) = &self.trial else {
+        let Some(trial) = &self.trial else {
             return true;
         };
         let answered = stun::confirmed(data);
-        if answered.is_none() || !checks.contains(&answered) {
+        if answered.is_none() || !trial.checks.contains(&answered) {
             return false;
         }
-        if let Share::Resumed(server) = &self.permit.share {
-            if let Some(r) = self.permit.app.udp.0.lock().resumed.get_mut(server) {
-                r.proven = true;
-            }
-        }
+        let permit = &mut self.permit;
+        permit.app.udp.0.lock().confirm(&mut permit.share);
         self.trial = None;
         true
     }
@@ -294,20 +333,25 @@ struct Listener {
     front: Arc<UdpSocket>,
     index: usize,
     route: Option<Udp>,
+    // When the route was new or last changed, and when its resume window closes.
+    since: Instant,
     resume_until: Instant,
     sessions: HashMap<(SocketAddrV4, Ipv4Addr), Arc<Session>>,
     jobs: JoinSet<(SocketAddrV4, Ipv4Addr)>,
 }
 impl Listener {
     /// Starts the resume window when the route is new or has changed, which ends its sessions.
+    /// Any other reload can only shorten the window, so that it never opens again.
     fn update(&mut self) {
         let state = self.app.state.load();
         let route = state.config.udp_routes.get(self.index);
+        let window = Duration::from_secs(state.config.limits.signaling_resume_secs as u64);
         if self.route.as_ref() != route {
             self.route = route.cloned();
-            let secs = state.config.limits.signaling_resume_secs;
-            self.resume_until = Instant::now() + Duration::from_secs(secs as u64);
+            self.since = Instant::now();
+            self.resume_until = self.since + window;
         }
+        self.resume_until = self.resume_until.min(self.since + window);
     }
     /// Decides whether a datagram may open a session. An error names the metric to count.
     fn admit(
@@ -339,14 +383,23 @@ impl Listener {
         }
         let server = stun::server_name(name);
         let window = Instant::now() < self.resume_until;
-        self.app.udp.0.lock().resume(server, window, l)?;
+        let mut usage = self.app.udp.0.lock();
+        usage.resume(self.index, server, window, l)?;
+        drop(usage);
         Ok(Admission {
             permit: Permit {
                 app: self.app.clone(),
-                share: Share::Resumed(server.into()),
+                share: Share::Resumed {
+                    route: self.index,
+                    server: server.into(),
+                    confirmed: false,
+                },
             },
             _ticket: None,
-            trial: Some([None; 4]),
+            trial: Some(Trial {
+                name: name.into(),
+                checks: [None; 4],
+            }),
         })
     }
     fn charge(
@@ -422,6 +475,7 @@ pub async fn listen(app: Arc<App>, front: UdpSocket, index: usize) -> Result<()>
         front: Arc::new(front),
         index,
         route: None,
+        since: Instant::now(),
         resume_until: Instant::now(),
         sessions: HashMap::new(),
         jobs: JoinSet::new(),

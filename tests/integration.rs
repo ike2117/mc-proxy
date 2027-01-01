@@ -1621,3 +1621,100 @@ async fn a_trial_carries_only_checks_of_its_own_join() -> Result<()> {
     assert!(g.verified(&u, "serv:real").await?);
     g.s.close().await
 }
+#[tokio::test]
+async fn trials_cannot_outlive_the_confirmed_session() -> Result<()> {
+    let g = Gate::run("signaling_resume_secs=1\nudp_session_timeout_secs=2").await?;
+    let player = g.sender("127.0.0.1").await?;
+    assert!(g.verified(&player, "serv:clie").await?);
+    // The window is over, but the join may still change ports.
+    sleep(Duration::from_millis(1300)).await;
+    let trial = g.sender("127.0.0.1").await?;
+    assert!(g.arrives(&trial, &check("serv:clie")).await?.is_some());
+    assert_eq!(g.sessions().await?, 2);
+    // The confirmed session times out first. Its trial must not admit the next one.
+    timeout(WAIT, async {
+        while g.sessions().await? == 2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    assert_eq!(g.sessions().await?, 1);
+    let next = g.sender("127.0.0.1").await?;
+    assert!(g.arrives(&next, &check("serv:clie")).await?.is_none());
+    g.s.close().await
+}
+#[tokio::test]
+async fn a_new_join_cannot_pass_as_a_resumed_one() -> Result<()> {
+    let g = Gate::run("signaling_resume_secs=60\nmax_udp_sessions_per_ip=1").await?;
+    g.join("127.0.0.1", "serv", "real").await?;
+    let u = g.sender("127.0.0.1").await?;
+    // The backend would answer the second check, and nobody would pay for the session.
+    assert!(g.arrives(&u, &check("serv:fake")).await?.is_some());
+    assert!(g.arrives(&u, &check("serv:real")).await?.is_none());
+    let mut open = 0;
+    for _ in 0..2 {
+        let u = g.sender("127.0.0.1").await?;
+        open += usize::from(g.arrives(&u, &check("serv:real")).await?.is_some());
+    }
+    assert_eq!(open, 1);
+    // Other client names still share the two sessions of the server's name.
+    let (second, third) = (g.sender("127.0.0.1").await?, g.sender("127.0.0.1").await?);
+    assert!(g.arrives(&second, &check("serv:two2")).await?.is_some());
+    assert!(g.arrives(&third, &check("serv:thr3")).await?.is_none());
+    g.s.close().await
+}
+/// Replaces part of the config and reloads it.
+async fn reconfigure(g: &Gate, from: &str, to: &str) -> Result<()> {
+    let raw = fs::read_to_string(&g.s.path)?;
+    assert!(raw.contains(from));
+    fs::write(&g.s.path, raw.replace(from, to))?;
+    g.s.app.reload().await
+}
+#[tokio::test]
+async fn resumed_joins_belong_to_one_udp_route() -> Result<()> {
+    let backend = UdpSocket::bind(LOCAL).await?;
+    let addr = UdpSocket::bind(LOCAL).await?.local_addr()?;
+    let g = Gate::run(&format!(
+        "signaling_resume_secs=60\n[[udp_routes]]\nname='other'\nlisten_addr='{addr}'\ntarget='{}'\nrequire_active_tcp=false\nvalidate_stun=true\nrequire_signaling='bedrock'",
+        backend.local_addr()?
+    ))
+    .await?;
+    let other = |name: &'static str| {
+        let backend = &backend;
+        async move {
+            let u = UdpSocket::bind(LOCAL).await?;
+            u.send_to(&check(name), addr).await?;
+            anyhow::Ok(timeout(QUIET, backend.recv(&mut [0; 99])).await.is_ok())
+        }
+    };
+    // Both sessions of the name on one route leave those on the other.
+    let (a, b) = (g.sender("127.0.0.1").await?, g.sender("127.0.0.1").await?);
+    for u in [&a, &b] {
+        assert!(g.arrives(u, &check("full:clie")).await?.is_some());
+    }
+    assert!(other("full:clie").await?);
+    // A join confirmed on one route is unknown on the other after the window.
+    let player = g.sender("127.0.0.1").await?;
+    assert!(g.verified(&player, "serv:clie").await?);
+    reconfigure(&g, "signaling_resume_secs=60", STRICT).await?;
+    assert!(!other("serv:clie").await?);
+    let moved = g.sender("127.0.0.1").await?;
+    assert!(g.arrives(&moved, &check("serv:clie")).await?.is_some());
+    g.s.close().await
+}
+#[tokio::test]
+async fn a_reload_can_only_shorten_the_resume_window() -> Result<()> {
+    let g = Gate::run("signaling_resume_secs=60").await?;
+    let player = g.sender("127.0.0.1").await?;
+    assert!(g.verified(&player, "serv:clie").await?);
+    let late = g.sender("127.0.0.1").await?;
+    // Raising the value again does not open the window a second time.
+    for (from, to) in [(60, 0), (0, 60)] {
+        let line = |n| format!("signaling_resume_secs={n}");
+        reconfigure(&g, &line(from), &line(to)).await?;
+        assert!(g.arrives(&late, &check("late:late")).await?.is_none());
+    }
+    assert!(g.arrives(&player, &[22]).await?.is_some());
+    g.s.close().await
+}

@@ -90,6 +90,15 @@ The live test used the same versions and topology, with a new client built on th
 | Client port changed after the window, old port still reaching the client | The resumed player stayed in game. |
 | Client port changed, old port dead | The player was disconnected after about 25 seconds, with this version and the one before it, and without any restart. The new port was let in and Geyser answered its checks, but sent the game to the old port. |
 
+A third review, by reading, found four smaller gaps. Each now has a regression test that fails without its fix.
+
+| Problem | Result |
+| --- | --- |
+| A join stayed confirmed after its confirmed session closed, as long as a trial was open, so a chain of trials could go on after the window | Only confirmed sessions that are still open count. |
+| A trial compared only the server's ICE name, so a player with a new join could start one under a made-up client name and then confirm it with their real check. The session counted against no address. | A trial forwards only checks with its own full `USERNAME`. The limit of two sessions still goes by the server's name. |
+| UDP routes shared resumed joins and their limit of two sessions | Both are kept per UDP route. |
+| A reload with a lower `signaling_resume_secs` left an open window as it was | The window closes at the earlier time. A reload never extends or reopens it, unless it changes the route. |
+
 **Why the window stays:** without it every proxy restart disconnects all Bedrock players. What an attacker gains from it is now limited to a quarter of the session table and to stopping other players from resuming. Setting `signaling_resume_secs = 0` removes both.
 
 ---
