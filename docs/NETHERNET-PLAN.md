@@ -141,6 +141,27 @@ A review of this change, by reading, led to these fixes. Each has a regression t
 | During a route change, a new session could trade places with an ending one | Ending sessions no longer take part. |
 | An empty datagram from the backend counted as game data | It does not. |
 
+### Fourth Review
+
+Another review, by reading, had five findings. They were checked on 2026-12-31 against the libjuice source, and live with Paper 26.4.1 build 94, Geyser 2.13.0 build 1360 and a client built on the libraries in the Geyser jar, which logged in and chatted. Each live check ran with the version before and after. Each fix has a regression test that fails without it.
+
+| Finding | Result |
+| --- | --- |
+| If the only check of a new address or its answer is lost, the address can never be proven | Wrong as stated. libjuice sends the same check again after 0.5, 1, 2, 4, 8 and 16 seconds, and after each check from the client. With the first three checks or answers lost, play resumed after 6 seconds, before and after this change. But there was a related gap: libjuice never checks an address again once it has accepted an answer from there. If the proxy had closed that session in the meantime, the address could not prove itself anymore. Such an address now borrows checks. The proof is the same: a signed answer to a check that went only there. |
+| A new join from the address and port of an earlier one runs on the old session | True. libjuice maps an address to one connection and drops everything else from there until that one is gone. Then it accepts the new join through the old session, which kept the old grant, password and accounting. The proxy now ends the old session when Geyser accepts the new join. Ending it on the check alone would let anyone with a join of their own close a player's session from a forged address. |
+| A refused session extends the grant | True. Only a session that opened does. |
+| UDP routes with the same signaling route share the serving session | True. The state is kept per UDP route. |
+| A trial can be confirmed after its second | True. The time is checked with the answer. |
+
+| Live check | Before | After |
+| --- | --- | --- |
+| Left, joined again from the same port, then the port changed | Disconnected after 23 seconds | Resumed after 3 and 6 seconds |
+| Second address proven while the first one works, unused for 18 seconds (with `udp_session_timeout_secs = 12`), then the only one left | Disconnected after 24 seconds | Resumed after 6 seconds |
+| Address changed twice | Resumed after 6 and 3 seconds | Resumed after at most 3 seconds |
+| Address changed twice, then back to the second one | Resumed | Resumed |
+
+**Not covered:** a new join that Geyser accepts but that has no grant anymore, for example because the table was full, cannot open a session and has to signal again. Someone who can read a player's checks and forge their address can still end the session by using one transaction ID for both joins. It opens again with the player's next check, about 5 seconds later.
+
 ---
 
 ## Fact vs. Assumption Separation

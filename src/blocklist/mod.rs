@@ -25,9 +25,11 @@ impl std::fmt::Display for Full {
     }
 }
 impl std::error::Error for Full {}
-/// Covers two passes of the kernel's garbage collection. A concurrent
-/// transaction can void one of them.
 pub const RECLAIM: Duration = Duration::from_millis(250);
+/// The kernel collects garbage every 100 milliseconds at best. Every transaction voids a pass
+/// that it overlaps, even one that fails, and an idle CPU may put a pass off. In testing, a
+/// slot was free up to 0.9 seconds after the expiry. There is no upper bound.
+pub const RETRIES: usize = 6;
 
 #[async_trait]
 pub trait Blocklist: Send + Sync {

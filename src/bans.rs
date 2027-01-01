@@ -1,6 +1,6 @@
 //! Hold each rejected TCP socket until the batch containing its IP commits.
 use crate::{
-    blocklist::{Full, RECLAIM},
+    blocklist::{Full, RECLAIM, RETRIES},
     App,
 };
 use anyhow::{ensure, Result};
@@ -69,21 +69,7 @@ impl Bans {
                 let Ok(req) = rx.try_recv() else { break };
                 requests.push(req);
             }
-            let mut result = commit(&app, &requests).await;
-            // Expired bans may be about to release their slots. Wait without
-            // holding the lock and retry only what did not fit.
-            if let Ok(failed) = &result {
-                if !failed.is_empty() {
-                    let (retry, done): (Vec<_>, _) =
-                        requests.drain(..).partition(|r| failed.contains(&r.ip));
-                    for request in done {
-                        reply(&app, request, true);
-                    }
-                    requests = retry;
-                    sleep(RECLAIM).await;
-                    result = commit(&app, &requests).await;
-                }
-            }
+            let result = settle(&app, &mut requests).await;
             if let Err(e) = &result {
                 tracing::error!(%e,"automatic ban batch failed")
             }
@@ -100,6 +86,25 @@ impl Bans {
             }
         }
     }
+}
+/// Commits the requests, and answers and removes those that are in the kernel before others.
+/// Returns the addresses that found no free slot.
+async fn settle(app: &App, requests: &mut Vec<Request>) -> Result<Vec<Ipv4Addr>> {
+    for _ in 0..RETRIES {
+        let failed = commit(app, requests).await?;
+        if failed.is_empty() {
+            return Ok(failed);
+        }
+        // Expired bans may be about to release their slots. Wait without
+        // holding the lock and retry only what did not fit.
+        let (retry, done): (Vec<_>, _) = requests.drain(..).partition(|r| failed.contains(&r.ip));
+        for request in done {
+            reply(app, request, true);
+        }
+        *requests = retry;
+        sleep(RECLAIM).await;
+    }
+    commit(app, requests).await
 }
 fn reply(app: &App, request: Request, accepted: bool) {
     if request.reply.send(accepted).is_err() {

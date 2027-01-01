@@ -87,6 +87,7 @@ With `require_signaling`, a UDP session opens only for a join that Geyser has ju
   * They return to the address and port they joined from, more than `udp_session_timeout_secs` after leaving it. The proxy keeps only that one reserved until the game ends. `udp_moved` counts these packets.
   * The UDP route has no `require_signaling`.
   * All sessions of the address they joined from are in use. `udp_limit` counts these packets.
+* **A new join can reuse the address and port of an earlier one.** Geyser ignores it until it has dropped the earlier connection, which takes up to 30 seconds if the player did not leave cleanly. Once Geyser accepts the new join, the proxy ends the old session, and the new join gets its own.
 
 In the metrics, `mc_proxy_signaling_grants` is the number of joins that may open a session. Under `mc_proxy_drops_total`, `signaling_grant` counts UDP checks without a join, `signaling_http` counts refused HTTP messages, `udp_moved` counts packets from the address that a player in game joined from and has left, and `signaling_ufrag` counts answered joins whose names could not be read. If `signaling_ufrag` rises, those players cannot connect: remove `require_signaling` and reload.
 
@@ -137,7 +138,7 @@ Compose runs only the proxy. The Linux host owns `wg0` and its keys. The proxy u
 
 ## Operations
 
-Automatic bans use a bounded queue with 1,024 slots. A worker groups up to 128 requests over five milliseconds and uses the longest requested TTL per address. It rechecks the current allowlist and dry-run policy before committing. A failed or full queue, or an eight-second wait timeout, logs an error and closes the affected socket without a guarantee of FIN/RST suppression. Queued bans still run after a caller times out. When a batch exceeds the 65,536-address kernel limit, the worker commits as many entries as fit. The kernel releases the slots of expired bans every 100 milliseconds, so the worker waits 250 milliseconds and retries the rest once. Any still left fail. Other bans and unbans can run during the wait. A manual ban that finds the set full retries up to three times at the same interval. Unbanning an absent address succeeds if the set exists.
+Automatic bans use a bounded queue with 1,024 slots. A worker groups up to 128 requests over five milliseconds and uses the longest requested TTL per address. It rechecks the current allowlist and dry-run policy before committing. A failed or full queue, or an eight-second wait timeout, logs an error and closes the affected socket without a guarantee of FIN/RST suppression. Queued bans still run after a caller times out. When a batch exceeds the 65,536-address kernel limit, the worker commits as many entries as fit. The slot of an expired ban becomes free some time after the expiry, when the kernel next collects garbage. That usually takes under 0.3 seconds, and up to 0.9 in testing, but the kernel gives no upper limit. So the worker retries the rest up to six times, 250 milliseconds apart. Any still left fail. Other manual bans and unbans can run during the wait, and further automatic bans wait in the queue. A manual ban that finds the set full retries in the same way. Unbanning an absent address succeeds if the set exists.
 
 ```sh
 mc-proxy status

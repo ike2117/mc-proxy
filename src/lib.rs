@@ -23,7 +23,7 @@ pub mod udp_proxy;
 
 use anyhow::{ensure, Result};
 use arc_swap::ArcSwap;
-use blocklist::{contains, memory::MemoryBlocklist, Blocklist, Full, Ipv4Range, RECLAIM};
+use blocklist::{contains, memory::MemoryBlocklist, Blocklist, Full, Ipv4Range, RECLAIM, RETRIES};
 use config::Config;
 use ratelimit::{Counts, Rates};
 use std::{net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
@@ -286,7 +286,7 @@ impl App {
     pub async fn ban(&self, ip: Ipv4Addr, secs: u64, reason: &str, force: bool) -> Result<()> {
         ensure!((1..=31536000).contains(&secs), "invalid ban ttl");
         // Wait for expired bans to release their slots without blocking others.
-        for _ in 0..3 {
+        for _ in 0..RETRIES {
             match self.try_ban(ip, secs, reason, force).await {
                 Err(e) if e.is::<Full>() => tokio::time::sleep(RECLAIM).await,
                 result => return result,

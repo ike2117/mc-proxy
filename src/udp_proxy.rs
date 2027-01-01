@@ -197,6 +197,31 @@ struct Trial {
     name: Box<[u8]>,
     // The latest checks passed on. Clients may send more than one before the first answer.
     checks: [Option<stun::Transaction>; 4],
+    until: Instant,
+}
+/// The latest checks that a client sent through a session, and whether each was for another
+/// join. A new join may come from the address and port of an earlier one. Geyser drops its
+/// checks until the earlier connection is gone, so an answer to one shows that the session has
+/// to make way. The check alone does not, because its source may be forged.
+#[derive(Default)]
+struct Joins([Option<(stun::Transaction, bool)>; 4]);
+impl Joins {
+    fn sent(&mut self, name: &[u8], data: &[u8]) {
+        let (Some(check), Some(user)) = (stun::requested(data), stun::binding_request(data)) else {
+            return;
+        };
+        self.0.rotate_right(1);
+        self.0[0] = Some((check, user != name));
+    }
+    /// Whether the datagram from the backend accepts another join. The client picks the
+    /// transaction IDs, so one that a check of this join has used too does not count.
+    fn replaced(&self, data: &[u8]) -> bool {
+        let Some(answer) = stun::confirmed(data) else {
+            return false;
+        };
+        let same = |other| self.0.contains(&Some((answer, other)));
+        same(true) && !same(false)
+    }
 }
 /// What a session holds while it exists.
 struct Admission {
@@ -232,7 +257,9 @@ impl Admission {
             return true;
         };
         let answered = stun::confirmed(data);
-        if answered.is_none() || !trial.checks.contains(&answered) {
+        // The datagram may be read before the timer that ends the trial.
+        let late = Instant::now() >= trial.until;
+        if late || answered.is_none() || !trial.checks.contains(&answered) {
             return false;
         }
         let permit = &mut self.permit;
@@ -251,10 +278,17 @@ struct Session {
     // Where the session was opened from. The backend knows the client by this address, and
     // would take another one for a new client.
     home: Path,
-    opened: Instant,
     admission: Mutex<Admission>,
+    // The full username of the join, on a route that requires signaling.
+    name: Option<Box<[u8]>>,
+    joins: Mutex<Joins>,
     // Keeps the join valid. Resumed sessions have none.
     ticket: Option<Ticket>,
+}
+/// The join that the first datagram of a session names, on a route that requires signaling.
+fn join_name(r: &Udp, data: &[u8]) -> Option<Box<[u8]>> {
+    r.require_signaling.as_ref()?;
+    stun::binding_request(data).map(Into::into)
 }
 fn allowed(app: &App, r: &Udp, ip: Ipv4Addr) -> bool {
     let s = app.state.load();
@@ -272,8 +306,8 @@ fn allowed(app: &App, r: &Udp, ip: Ipv4Addr) -> bool {
 }
 impl Session {
     fn deadline(&self, ttl: Duration) -> Instant {
-        if self.admission.lock().trial.is_some() {
-            return self.opened + TRIAL;
+        if let Some(trial) = &self.admission.lock().trial {
+            return trial.until;
         }
         *self.last.lock() + ttl
     }
@@ -304,6 +338,10 @@ impl Session {
                     if !self.admission.lock().received(&buf[..n]) {
                         continue;
                     }
+                    // The client repeats the check, which opens a session of the new join.
+                    if self.name.is_some() && self.joins.lock().replaced(&buf[..n]) {
+                        return Ok(());
+                    }
                     *self.last.lock() = Instant::now();
                     let to = self.ticket.as_ref().and_then(|t| {
                         t.roam().received(self.id, &buf[..n], |ip| allowed(app, &self.route, ip))
@@ -317,6 +355,9 @@ impl Session {
         ensure!(data.len() <= 2048);
         if !self.admission.lock().sent(data) {
             return Ok(());
+        }
+        if let Some(name) = &self.name {
+            self.joins.lock().sent(name, data);
         }
         let mut packet = [0; 2076];
         let payload =
@@ -433,6 +474,7 @@ impl Listener {
             trial: Some(Trial {
                 name: name.into(),
                 checks: [None; 4],
+                until: Instant::now() + TRIAL,
             }),
         };
         Ok((admission, None))
@@ -508,19 +550,22 @@ impl Listener {
         };
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
         socket.connect(r.target).await?;
-        let session = Arc::new(Session {
+        let mut session = Session {
             id: (self.index, self.opened),
             socket,
             last: Mutex::new(Instant::now()),
             route: r.clone(),
             path: Mutex::new(path),
             home: path,
-            opened: Instant::now(),
             admission: Mutex::new(admission),
+            name: join_name(r, data),
+            joins: Mutex::default(),
             ticket,
-        });
+        };
         self.opened += 1;
         session.send(data, true).await?;
+        session.ticket.iter_mut().for_each(Ticket::opened);
+        let session = Arc::new(session);
         let previous = self.sessions.insert(path, session.clone());
         debug_assert!(previous.is_none());
         self.homes.insert(path);
@@ -705,6 +750,44 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1100)).await;
         l.forward(new, &signed(1, PASSWORD)).await?;
         Ok(l.sessions[&new].id == id)
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answer_does_not_confirm_a_trial() -> Result<()> {
+        let firewall = Arc::new(MemoryBlocklist::default());
+        let app = App::start("config/config.toml".into(), firewall).await?;
+        let state = state(&app, 1).await?;
+        let front = bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
+        app.state.store(Arc::new(state));
+        let l = Listener::new(app.clone(), front, 0);
+        let state = app.state.load_full();
+        let route = &state.config.udp_routes[0];
+        let name = b"\0\x06\0\x09serv:clie\0\0\0";
+        let request = [&message(0, 40, 7), &name[..], &[0, 8, 0, 20], &[0; 20]].concat();
+        for (millis, confirmed) in [(999, true), (1000, false)] {
+            let admitted = l.admit(&state, route, Ipv4Addr::LOCALHOST, &request);
+            let (mut admission, _) = admitted.map_err(anyhow::Error::msg)?;
+            assert!(admission.sent(&request));
+            tokio::time::advance(Duration::from_millis(millis)).await;
+            assert_eq!(admission.received(&message(1, 0, 7)), confirmed);
+            assert_eq!(admission.trial.is_none(), confirmed);
+        }
+        Ok(())
+    }
+    #[test]
+    fn only_an_answer_to_another_join_replaces_a_session() {
+        let request = |name: &[u8; 9], id| {
+            let name = [&[0, 6, 0, 9], &name[..], &[0; 3]].concat();
+            [&message(0, 40, id), &name[..], &[0, 8, 0, 20], &[0; 20]].concat()
+        };
+        let own = b"serv:clie";
+        let mut joins = Joins::default();
+        joins.sent(own, &request(own, 1));
+        joins.sent(own, &request(b"next:clie", 2));
+        assert!(!joins.replaced(&message(1, 0, 1)) && joins.replaced(&message(1, 0, 2)));
+        // Neither an unknown answer nor a request counts, nor an ID that both have used.
+        assert!(!joins.replaced(&message(1, 0, 3)) && !joins.replaced(&message(0, 0, 2)));
+        joins.sent(own, &request(own, 2));
+        assert!(!joins.replaced(&message(1, 0, 2)));
     }
     #[tokio::test]
     async fn a_session_that_a_reload_ends_does_not_trade_places() -> Result<()> {

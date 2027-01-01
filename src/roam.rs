@@ -9,6 +9,10 @@
 //! backend checks every new address once. Later its checks of a silent address are lent to
 //! another one of the player.
 //!
+//! Geyser repeats a check until it is answered, so a lost one does no harm. But it never again
+//! checks an address whose answer it has accepted, even if the session there has ended since.
+//! Such an address borrows checks as well, and proves itself in the same way.
+//!
 //! This does not rule out a go-between that can pass the check on to the player and gets the
 //! signed answer back. The answer also names the address that the player got the check from,
 //! but that cannot tell them apart: NAT may change it on either side, and its value is known
@@ -42,7 +46,8 @@ struct Leg {
     path: Path,
     // When the client last used it. The source may be forged.
     heard: Instant,
-    // The latest check that the backend sent through this session.
+    // The latest check that the backend sent through this session. None if the backend has not
+    // checked this address since the session opened.
     latest: Option<Transaction>,
     // A check that only this path has seen, until it is answered.
     check: Option<Transaction>,
@@ -52,8 +57,10 @@ struct Leg {
     // How many checks it has borrowed since the player last answered one from here.
     missed: u32,
 }
+/// The sessions of the join on one UDP route. Each route has its own backend, and its own game.
 #[derive(Default)]
 struct State {
+    route: usize,
     // One for each session, which max_udp_sessions_per_ip limits.
     legs: Vec<Leg>,
     // The session through which the backend sends the game.
@@ -75,37 +82,41 @@ impl State {
     }
     /// Picks the path that gets a check in place of the serving one. Forged datagrams can make
     /// a dead path look used, but not answer for it, so each missed check puts it further back.
+    /// A path that the backend is checking itself has to answer that check first.
     fn borrower(&mut self, now: Instant, allowed: impl Fn(Ipv4Addr) -> bool) -> Option<&mut Leg> {
         let (serving, silent) = (self.serving?, self.silent(now)?);
         let lost = self.lost;
         let others = self.legs.iter_mut().filter(|l| {
             l.id != serving
-                && l.id.0 == serving.0
-                && l.known
+                && (l.known || l.latest.is_none())
                 && (lost || l.heard > silent)
                 && allowed(*l.path.peer.ip())
         });
-        others.max_by_key(|l| (Reverse(l.missed), l.heard))
+        others.max_by_key(|l| (Reverse(l.missed), l.known, l.heard))
     }
 }
 /// What is known about the sessions of one join.
 pub(crate) struct Roam {
     // Signs the client's answers. Without it the join never moves.
     password: Option<Box<[u8]>>,
-    state: Mutex<State>,
+    // One for each UDP route with a session.
+    states: Mutex<Vec<State>>,
+}
+fn on(states: &mut [State], id: Id) -> Option<&mut State> {
+    states.iter_mut().find(|s| s.route == id.0)
 }
 impl Roam {
     pub(crate) fn new(password: Option<&[u8]>) -> Self {
         Self {
             password: password.map(Into::into),
-            state: Mutex::default(),
+            states: Mutex::default(),
         }
     }
     /// Whether the datagram is the player's answer to the check that only this path has seen.
     fn answered(&self, id: Id, data: &[u8]) -> Option<Transaction> {
         let password = self.password.as_ref()?;
         let answer = stun::confirmed(data)?;
-        let asked = self.state.lock().leg(id)?.check == Some(answer);
+        let asked = on(&mut self.states.lock(), id)?.leg(id)?.check == Some(answer);
         // The lock is free again, so that bad signatures do not hold up the backend's side.
         (asked && stun::signed(data, password)).then_some(answer)
     }
@@ -114,7 +125,15 @@ impl Roam {
     pub(crate) fn sent(&self, id: Id, path: Path, data: &[u8]) -> Option<Id> {
         self.password.as_ref()?;
         let answer = self.answered(id, data);
-        let mut state = self.state.lock();
+        let mut states = self.states.lock();
+        if on(&mut states, id).is_none() {
+            let route = id.0;
+            states.push(State {
+                route,
+                ..State::default()
+            });
+        }
+        let state = on(&mut states, id)?;
         let now = Instant::now();
         let Some(leg) = state.leg(id) else {
             state.legs.push(Leg {
@@ -141,7 +160,7 @@ impl Roam {
             state.lost &= state.leg(id)?.check.is_some();
             return None;
         }
-        if id.0 != serving.0 || proven.is_none_or(|until| now > until) {
+        if proven.is_none_or(|until| now > until) {
             return None;
         }
         state.silent(now)?;
@@ -166,7 +185,8 @@ impl Roam {
         allowed: impl Fn(Ipv4Addr) -> bool,
     ) -> Option<Path> {
         self.password.as_ref()?;
-        let mut state = self.state.lock();
+        let mut states = self.states.lock();
+        let state = on(&mut states, id)?;
         let game = !data.is_empty() && !stun::is_stun(data);
         // A session that is closing has no leg anymore.
         if game && state.serving != Some(id) && state.leg(id).is_some() {
@@ -205,7 +225,10 @@ impl Roam {
     }
     /// Forgets a session that has ended, or is about to.
     pub(crate) fn closed(&self, id: Id) {
-        self.state.lock().legs.retain(|l| l.id != id);
+        self.states.lock().retain_mut(|s| {
+            s.legs.retain(|l| l.id != id);
+            !s.legs.is_empty()
+        });
     }
 }
 
@@ -253,8 +276,11 @@ pub(crate) mod tests {
         }
         fn check_if(&self, id: Id, check: u8, f: impl Fn(Ipv4Addr) -> bool) -> Option<Path> {
             let to = self.received(id, &message(0, 0, check), f);
-            let own = self.state.lock().leg(id).map(|l| l.path);
+            let own = on(&mut self.states.lock(), id).and_then(|s| Some(s.leg(id)?.path));
             to.filter(|_| to != own)
+        }
+        fn serving(&self) -> Option<Id> {
+            on(&mut self.states.lock(), OLD)?.serving
         }
         fn answer(&self, id: Id, host: u8, check: u8) -> Option<Id> {
             self.sent(id, path(host), &signed(check, PASSWORD))
@@ -402,7 +428,7 @@ pub(crate) mod tests {
         assert_eq!(roam.check(OLD, 4), Some(path(2)));
         assert_eq!(roam.answer(NEW, 2, 4), Some(OLD));
         // The path that was left behind keeps the time it was last used.
-        let heard = |id| roam.state.lock().leg(id).map(|l| l.heard);
+        let heard = |id| on(&mut roam.states.lock(), id).and_then(|s| Some(s.leg(id)?.heard));
         assert!(heard(NEW) < heard(other));
         // Forged datagrams from there make it look used. The new address dies at once, and the
         // player goes on to the third one.
@@ -419,6 +445,50 @@ pub(crate) mod tests {
             assert_eq!(roam.check(OLD, check), host.map(path));
         }
         assert_eq!(roam.answer(other, 3, 10), Some(OLD));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_repeated_check_still_proves_the_address() {
+        // The first copy, or the answer to it, was lost. Geyser sends the same check again.
+        let roam = Roam::game();
+        for _ in 0..3 {
+            assert_eq!(roam.check(NEW, 1), None);
+            pass(1000).await;
+        }
+        assert_eq!(roam.answer(NEW, 2, 1), Some(OLD));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_the_backend_does_not_check_again_borrows() {
+        let roam = Roam::game();
+        pass(1000).await;
+        roam.uses(NEW, 2);
+        assert_eq!(roam.check(OLD, 1), Some(path(2)));
+        // It still has to answer.
+        assert_eq!(roam.uses(NEW, 2), None);
+        assert_eq!(roam.answer(NEW, 2, 1), Some(OLD));
+        // One that the backend checks itself has to answer that check first.
+        let roam = Roam::game();
+        roam.check(NEW, 1);
+        pass(1000).await;
+        roam.uses(NEW, 2);
+        assert_eq!(roam.check(OLD, 2), None);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn each_udp_route_has_its_own_game() {
+        let roam = Roam::game();
+        let other: [Id; 2] = [(1, 1), (1, 2)];
+        roam.uses(other[0], 3);
+        roam.received(other[0], GAME, |_| true);
+        roam.uses(other[1], 4);
+        // The game on the other route came last, and hides neither this one nor its checks.
+        for (new, old, host) in [(NEW, OLD, 2), (other[1], other[0], 4)] {
+            assert_eq!(roam.check(new, host), None);
+            pass(1000).await;
+            assert_eq!(roam.answer(new, host, host), Some(old));
+        }
+        for id in [OLD, NEW, other[0], other[1]] {
+            roam.closed(id);
+        }
+        assert!(roam.states.lock().is_empty());
     }
     #[tokio::test(start_paused = true)]
     async fn the_next_check_after_a_move_can_be_lent_again() {
@@ -440,12 +510,12 @@ pub(crate) mod tests {
     async fn only_game_data_of_an_open_session_names_the_serving_one() {
         let roam = Roam::game();
         roam.received(NEW, &[], |_| true);
-        assert_eq!(roam.state.lock().serving, Some(OLD));
+        assert_eq!(roam.serving(), Some(OLD));
         // The first session is about to end, but its backend socket is still open.
         roam.closed(OLD);
         roam.received(NEW, GAME, |_| true);
         roam.received(OLD, GAME, |_| true);
-        assert_eq!(roam.state.lock().serving, Some(NEW));
+        assert_eq!(roam.serving(), Some(NEW));
         roam.check(NEW, 1);
         pass(1000).await;
         assert_eq!(roam.answer(NEW, 2, 1), None);

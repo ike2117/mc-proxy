@@ -39,11 +39,21 @@ impl Grant {
 pub(crate) struct Ticket {
     grant: Arc<Grant>,
     ttl: Duration,
+    opened: bool,
 }
 impl Ticket {
     fn new(grant: Arc<Grant>, ttl: Duration) -> Self {
         grant.life.lock().sessions += 1;
-        Self { grant, ttl }
+        Self {
+            grant,
+            ttl,
+            opened: false,
+        }
+    }
+    /// Notes that the session has opened. Until then it does not extend the grant, or refused
+    /// checks could keep an unused one.
+    pub(crate) fn opened(&mut self) {
+        self.opened = true;
     }
     /// Who pays for the sessions of the join.
     pub(crate) fn owner(&self) -> Ipv4Addr {
@@ -58,7 +68,9 @@ impl Drop for Ticket {
         let mut life = self.grant.life.lock();
         debug_assert!(life.sessions > 0);
         life.sessions -= 1;
-        life.until = Instant::now() + self.ttl;
+        if self.opened {
+            life.until = Instant::now() + self.ttl;
+        }
     }
 }
 /// Holds every grant twice: by route and name for a lookup, and by owner for the limits.
@@ -290,8 +302,9 @@ mod tests {
         assert!(grants.find(1, b"one", &l).is_none());
         assert!(grants.find(0, b"two", &l).is_none());
         tokio::time::advance(Duration::from_secs(9)).await;
-        let ticket = grants.find(0, b"one", &l);
+        let mut ticket = grants.find(0, b"one", &l);
         assert_eq!(ticket.as_ref().map(Ticket::owner), Some(A));
+        ticket.iter_mut().for_each(Ticket::opened);
         // A long game keeps the grant. It then lasts for one more lifetime.
         tokio::time::advance(Duration::from_secs(9999)).await;
         grants.insert(0, &join(b"two"), A, &l);
@@ -305,6 +318,17 @@ mod tests {
         assert_eq!((grants.total(), grants.0.lock().total), (0, 2));
         grants.insert(0, &join(b"new"), A, &l);
         assert_eq!((grants.total(), grants.0.lock().total), (1, 1));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn refused_sessions_do_not_extend_a_grant() {
+        let (grants, l) = (Grants::default(), limits(8, 8));
+        grants.insert(0, &join(b"one"), A, &l);
+        for _ in 0..9 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(grants.find(0, b"one", &l).is_some());
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(grants.find(0, b"one", &l).is_none());
     }
     #[test]
     fn one_address_replaces_only_its_own_grants() {

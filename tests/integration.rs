@@ -1791,6 +1791,32 @@ async fn a_player_in_game_keeps_the_backend_socket_on_a_new_address() -> Result<
     assert!(g.arrives(&old, &check("serv:clie")).await?.is_some());
     g.s.close().await
 }
+/// A player who joins again from the same address and port, before the old session has ended.
+#[tokio::test]
+async fn a_new_join_on_the_same_port_gets_its_own_session() -> Result<()> {
+    let g = Gate::run(&format!("{STRICT}\nmax_udp_sessions_per_ip=1")).await?;
+    g.join("127.0.0.1", "serv", "clie").await?;
+    g.join("127.0.0.2", "next", "clie").await?;
+    let player = g.sender("127.0.0.9").await?;
+    let first = g.arrives(&player, &check("serv:clie")).await?;
+    let mut again = check("next:clie");
+    again[19] ^= 1;
+    // Until the backend accepts it, it may be forged, so the session stays.
+    for _ in 0..2 {
+        assert_eq!(g.arrives(&player, &again).await?, first);
+    }
+    let first = first.ok_or_else(|| anyhow::anyhow!("no session"))?;
+    assert!(reaches(&g, first, &[23], &player).await?);
+    assert!(!reaches(&g, first, &success(&again), &player).await?);
+    assert_eq!(g.sessions().await?, 0);
+    // The client repeats the check, and the address that signaled this join pays.
+    let second = g.arrives(&player, &again).await?;
+    assert!(second.is_some_and(|s| s != first));
+    let other = g.sender("127.0.0.9").await?;
+    assert!(g.arrives(&other, &check("next:clie")).await?.is_none());
+    assert!(g.arrives(&other, &check("serv:clie")).await?.is_some());
+    g.s.close().await
+}
 #[tokio::test]
 async fn a_player_stays_put_without_proof_of_the_new_address() -> Result<()> {
     let g = Gate::run(STRICT).await?;
@@ -1806,11 +1832,14 @@ async fn a_player_stays_put_without_proof_of_the_new_address() -> Result<()> {
     }
     // A player can sign, but knows the request only where it went.
     let other = g.sender("127.0.0.3").await?;
-    assert!(g.arrives(&other, &check("serv:clie")).await?.is_some());
+    let third = g.arrives(&other, &check("serv:clie")).await?;
+    let third = third.ok_or_else(|| anyhow::anyhow!("no third session"))?;
     assert!(g.arrives(&other, &signed(&request)).await?.is_some());
     assert!(reaches(&g, first, &[23], &old).await?);
-    // Nor does an unproven address borrow a check.
+    // Nor does an address borrow a check while the one it got itself has no answer.
     let mut request = request;
+    request[19] ^= 2;
+    assert!(reaches(&g, third, &request, &other).await?);
     request[19] ^= 1;
     assert!(reaches(&g, first, &request, &old).await?);
     g.s.close().await
