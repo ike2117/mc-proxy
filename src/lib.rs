@@ -511,7 +511,7 @@ mod tests {
     #[tokio::test]
     async fn slow_tls_feed_does_not_hold_reload_lock() -> Result<()> {
         let fw = Arc::new(MemoryBlocklist::default());
-        let app = App::start("config/config.toml".into(), fw).await?;
+        let app = App::start("config/config.example.toml".into(), fw).await?;
         let stalled = TcpListener::bind("127.0.0.1:0").await?;
         use_source(&app, format!("https://{}/", stalled.local_addr()?), None);
         let worker = app.clone();

@@ -9,7 +9,7 @@ Reference for `config.toml`, CLI flags, and environment variables. For step-by-s
 * Unknown options are errors.
 * Addresses are IPv4 `ip:port` (no hostnames as targets). Use `0.0.0.0` to bind all interfaces.
 * Top-level options must appear before the first `[section]`.
-* Full sample: [config/config.toml](../config/config.toml).
+* Full sample: [config/config.example.toml](../config/config.example.toml). Copy it to `config/config.toml`, which git ignores.
 
 Example of a small working config:
 

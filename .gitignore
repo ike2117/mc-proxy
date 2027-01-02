@@ -3,3 +3,4 @@
 /wireguard
 /config/geoip/*
 /config/feeds/*
+/config/config.toml

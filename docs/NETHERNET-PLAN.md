@@ -504,7 +504,7 @@ Currently `rules()` in [`src/blocklist/nftables.rs`](../src/blocklist/nftables.r
 1. **Collect all TCP listeners:** `tcp_ports = [c.listen_addr] + c.signaling_routes.map(|r| r.listen_addr)`.
 2. **`input` chain:** Apply `allowlist_v4` (`accept`), `external_block_v4` (`drop`), `banned_v4` (`drop`), and `syn_flood_v4` meter rules to **every** port in `tcp_ports` (in addition to `udp_routes`).
 3. **`output` chain:** Apply `ip daddr @allowlist_v4 <tcp_out> accept` and `ip daddr @banned_v4 <tcp_out> tcp flags & (fin | rst) != 0 drop` to **every** port in `tcp_ports` so silent-drop FIN/RST suppression works identically on signaling TCP `19132` and Java TCP `25565`.
-4. **Host / cloud firewall:** Permit `19132/tcp` (signaling) and `19132/udp` (NetherNet media; plus `19133/udp` if running `transport: both`). Backend Geyser ports remain reachable **only** from `10.10.0.1` over `wg0`.
+4. **Host / cloud firewall:** Permit `19132/tcp` (signaling) and `19132/udp` (NetherNet media; plus `19133/udp` if running `transport: both`). Backend Geyser ports remain reachable **only** from `10.10.0.1` over `mc-proxy`.
 
 ### 3.3 Affected Modules & Code Reuse Map
 

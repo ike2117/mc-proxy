@@ -25,7 +25,7 @@ write_files:
     permissions: "0755"
     content: |
       #!/bin/bash
-      # Safe to run again. It keeps existing keys and an already edited config.
+      # Safe to run again. It keeps existing keys and an existing config.
       set -euo pipefail
       . /etc/mc-proxy-setup.env
       dir=/opt/mc-proxy
@@ -57,23 +57,23 @@ write_files:
       (
         umask 077
         cd /etc/wireguard
-        test -e wg0.key || wg genkey > wg0.key
-        wg pubkey < wg0.key > wg0.pub
-        if [ ! -e wg0.conf ] || ! grep -q '^\[Peer\]' wg0.conf; then
+        test -e mc-proxy.key || wg genkey > mc-proxy.key
+        wg pubkey < mc-proxy.key > mc-proxy.pub
+        if [ ! -e mc-proxy.conf ] || ! grep -q '^\[Peer\]' mc-proxy.conf; then
           {
             printf '[Interface]\nAddress = 10.10.0.1/24\nListenPort = 51820\nMTU = 1420\n'
-            printf 'PrivateKey = %s\n' "$(cat wg0.key)"
+            printf 'PrivateKey = %s\n' "$(cat mc-proxy.key)"
             if [ -n "$BACKEND_PUBLIC_KEY" ]; then
               printf '\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.10.0.2/32\n' "$BACKEND_PUBLIC_KEY"
             fi
-          } > wg0.conf
+          } > mc-proxy.conf
         fi
       )
-      systemctl enable wg-quick@wg0
-      systemctl restart wg-quick@wg0
+      systemctl enable wg-quick@mc-proxy
+      systemctl restart wg-quick@mc-proxy
 
-      # Config. Written only while it is still the sample from the repository.
-      if git -C "$dir" diff --quiet -- config/config.toml; then
+      # Config. Written only if there is none yet.
+      if [ ! -e "$dir/config/config.toml" ]; then
         {
           cat <<'TOML'
       listen_addr = "0.0.0.0:25565"
@@ -138,7 +138,7 @@ write_files:
       cat > /root/mc-proxy-next-steps.txt <<EOF
       mc-proxy runs in DRY-RUN mode in $dir.
 
-      1. On the backend, create a WireGuard key and /etc/wireguard/wg0.conf:
+      1. On the backend, create a WireGuard key and /etc/wireguard/mc-proxy.conf:
 
          [Interface]
          Address = 10.10.0.2/32
@@ -146,12 +146,12 @@ write_files:
          PrivateKey = <BACKEND_PRIVATE_KEY>
 
          [Peer]
-         PublicKey = $(cat /etc/wireguard/wg0.pub)
+         PublicKey = $(cat /etc/wireguard/mc-proxy.pub)
          Endpoint = $endpoint:51820
          AllowedIPs = 10.10.0.1/32
          PersistentKeepalive = 25
 
-         Then: sudo systemctl enable --now wg-quick@wg0
+         Then: sudo systemctl enable --now wg-quick@mc-proxy
       2. If BACKEND_PUBLIC_KEY was empty, set it in /etc/mc-proxy-setup.env here and
          run: sudo mc-proxy-setup
       3. Set up the backend server: $dir/docs/DEPLOYMENT.md, step 4.
