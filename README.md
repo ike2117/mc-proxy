@@ -42,6 +42,10 @@ Faces show with `--faces`, which sends the names of the Java players you select 
 
 `./mc-proxy update` fast-forwards the checkout, builds from source and checks the config. It asks before restarting a running proxy (`-y` skips the question), and does not restart when nothing changed. It reports success only once the new proxy is healthy and has run for 10 seconds, which it waits for up to 2 minutes. This also applies when nothing changed, so `update` never calls a broken proxy up to date. If that fails, it says so and how to roll back, but undoes nothing itself. The last image that ran healthily is kept as `mc-proxy:previous` for a rollback.
 
+`./mc-proxy update --pull` downloads the prebuilt image instead of building. The image is the release named in `docker-compose.yml`, so it can be older than the source you just fetched. It does not work with settings that [build from source](docs/DEPLOYMENT.md#build-from-source).
+
+If your copy is too old to know `--pull`, run `git ls-files config/config.toml` first. If it prints nothing, run `git pull --ff-only` once. If it prints the file name, as in version 0.1.0, do not pull, because that can delete your config. Follow [these steps](docs/DEPLOYMENT.md#once-if-your-copy-tracks-configtoml) instead.
+
 To run it from anywhere:
 
 ```sh

@@ -485,7 +485,7 @@ docker compose up -d                              # only if check passed
 
 Your `config/config.toml` is not touched. Check [CONFIGURATION.md](CONFIGURATION.md) if `check` reports unknown options.
 
-`./mc-proxy update` does all this, always with `docker compose build`, and then waits until the new proxy is healthy. It keeps the last working image as `mc-proxy:previous`.
+`./mc-proxy update` does all this, with `docker compose build` unless you add `--pull`, and then waits until the new proxy is healthy. It keeps the last working image as `mc-proxy:previous`. With `pull_policy: always` (or `daily` and the like), it still checks and starts its own build, but needs a Docker Compose whose `docker compose run --help` lists `--pull`. Otherwise it stops before building.
 
 To roll back, pin the previous `image:` in `docker-compose.override.yml` and run `docker compose up -d --no-build`. If you [build from source](#build-from-source), this replaces the `image:` there, and `pull_policy` has to go as well. Put both back before the next upgrade, or remove the pin if there were none.
 

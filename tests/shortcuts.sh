@@ -10,6 +10,13 @@ case "$*" in info | 'compose version') exit ;; esac
 echo "$*" >> "$LOG"
 case "$*:$MODE" in
     'compose up'*) exit "$UP" ;;
+    'compose -f docker-compose.yml config --images'*) echo "$RELEASE" ;;
+    'compose config --images'*) echo "$NAMED" ;;
+    'compose config mc-proxy:'*)
+        # Also prints the services that it depends on, whose policies do not matter.
+        printf 'services:\n  a:\n    pull_policy: always\n  mc-proxy:\n%s\n  z:\n    pull_policy: daily\n' "$POLICY" ;;
+    'compose pull'*) exit "$PULL" ;;
+    'compose run --help:'*) echo "$RUN_HELP" ;;
     # While the script waits for the proxy, each call has a limit. What they answer depends on the
     # seconds that have passed.
     'compose ps --all --quiet'*) seconds=$(cat "$CLOCK"); [ -z "$LIMITED" ] && echo container || eval "$PS" ;;
@@ -44,7 +51,7 @@ case "$*" in '-s KILL 10 docker '*) shift 3 ;; *) echo "wrong limit: $*" >&2; ex
 LIMITED=yes exec "$@"
 FAKE
 chmod +x "$dir/docker" "$dir/sleep" "$dir/date" "$dir/timeout"
-export UP=0 CLOCK="$dir/clock" PREVIOUS= SIGNAL= LIMITED= PS='echo container' IMAGES='echo $PREVIOUS' START='echo running A healthy'
+export UP=0 PULL=0 RUN_HELP='      --pull string   Pull image before running' NAMED=ghcr.io/ike2117/mc-proxy:1 RELEASE=ghcr.io/ike2117/mc-proxy:1 POLICY= CLOCK="$dir/clock" PREVIOUS= SIGNAL= LIMITED= PS='echo container' IMAGES='echo $PREVIOUS' START='echo running A healthy'
 echo 0 > "$CLOCK"
 export PATH="$dir:$PATH" LOG="$dir/log" MODE= HEALTH= GOOD= RUNNING=old
 # Runs the script on a terminal. Prints the output, what docker was asked to run, and the exit code.
@@ -129,7 +136,7 @@ git -C "$dir/origin" commit -qm 1
 git clone -q "$dir/origin" "$dir/copy"
 MODE=
 steps() {
-    grep -E '^image tag|^compose (build|run|up)' "$LOG" | cut -d' ' -f1-4
+    grep -E '^image tag|^compose (build|pull|run --rm|up)' "$LOG" | cut -d' ' -f1-4
 }
 built='compose build mc-proxy
 compose run --rm -T'
@@ -146,6 +153,88 @@ expect "$(steps)" "image tag old mc-proxy:running
 $built
 image tag old mc-proxy:previous
 $up"
+# With --pull, the published image is downloaded instead of built.
+: > "$LOG"
+"$dir/copy/mc-proxy" update --pull -y >/dev/null 2>&1
+expect "$(steps)" "image tag old mc-proxy:running
+compose pull mc-proxy
+compose run --rm -T
+image tag old mc-proxy:previous
+$up"
+# Whoever does not restart now is told to download again later, not to build.
+code=0
+out=$(echo n | "$dir/copy/mc-proxy" update --pull 2>&1) || code=$?
+expect "$code" 1
+case $out in *"Run 'mc-proxy update --pull' again"*) ;; *) expect "$out" 'a hint with --pull' ;; esac
+# A failed download changes nothing, and neither do settings for a local build.
+pull_fails() {
+    : > "$LOG"
+    code=0
+    out=$("$dir/copy/mc-proxy" update --pull -y 2>&1) || code=$?
+    expect "$code $(steps)" "1 $1"
+    case $out in *"$2"*) ;; *) expect "$out" "$2" ;; esac
+}
+PULL=1
+pull_fails "image tag old mc-proxy:running
+compose pull mc-proxy" 'Download failed.'
+PULL=0
+NAMED=mc-proxy:local
+pull_fails '' "name $NAMED. Run 'mc-proxy update' without --pull"
+# Building would put the new code under a pinned tag, so that is not suggested.
+for NAMED in ghcr.io/ike2117/mc-proxy:0 ghcr.io/ike2117/mc-proxy@sha256:0 mc-proxy:previous; do
+    pull_fails '' "pin $NAMED, not $RELEASE. Remove that pin"
+done
+NAMED=mc-proxy:local RELEASE=mc-proxy:local
+pull_fails '' 'to name a published image'
+NAMED=ghcr.io/ike2117/mc-proxy:1 RELEASE=ghcr.io/ike2117/mc-proxy:1
+for policy in build never missing daily; do
+    POLICY="    pull_policy: $policy"
+    pull_fails '' "'pull_policy: $policy'"
+done
+POLICY='    pull_policy: always'
+: > "$LOG"
+"$dir/copy/mc-proxy" update --pull -y >/dev/null 2>&1
+expect "$(steps | sed -n 2p)" 'compose pull mc-proxy'
+POLICY=
+# After the download, the check and the start must not fetch yet another image. Older versions of
+# Compose do not know this option for `run`.
+starts() {
+    : > "$LOG"
+    "$dir/copy/mc-proxy" update -y "$@" >/dev/null 2>&1
+    grep -E '^compose (run --rm|up)' "$LOG"
+}
+expect "$(starts --pull)" 'compose run --rm -T --pull never mc-proxy check
+compose up -d --no-build --pull never mc-proxy'
+RUN_HELP='      --quiet-pull   Pull without printing progress information'
+expect "$(starts --pull)" 'compose run --rm -T mc-proxy check
+compose up -d --no-build --pull never mc-proxy'
+# An update that builds needs the option only if Compose would download over the build. Where the
+# check would do that anyway, the update stops before it builds.
+new_help='      --pull string   Pull image before running' old_help=$RUN_HELP
+for policy in '' build missing if_not_present never; do
+    POLICY=${policy:+"    pull_policy: $policy"}
+    for RUN_HELP in "$new_help" "$old_help"; do
+        expect "$(starts)" 'compose run --rm -T mc-proxy check
+compose up -d --no-build mc-proxy'
+    done
+done
+for policy in always daily weekly every_12h refresh; do
+    POLICY="    pull_policy: $policy"
+    RUN_HELP=$new_help
+    expect "$(starts)" 'compose run --rm -T --pull never mc-proxy check
+compose up -d --no-build --pull never mc-proxy'
+    RUN_HELP=$old_help
+    : > "$LOG"
+    code=0
+    out=$("$dir/copy/mc-proxy" update -y 2>&1) || code=$?
+    expect "$code $(steps)" '1 '
+    case $out in *"With 'pull_policy: $policy', this version"*) ;; *) expect "$out" 'a refusal' ;; esac
+done
+# After a download, older versions still start what was checked.
+POLICY='    pull_policy: always'
+expect "$(starts --pull)" 'compose run --rm -T mc-proxy check
+compose up -d --no-build --pull never mc-proxy'
+POLICY=
 # One that stopped, keeps crashing or has not shown yet that it works does not become the image
 # to roll back to. The last one that worked stays that.
 for HEALTH in 'exited unhealthy' 'restarting unhealthy' 'running starting' 'running unhealthy' 'running '; do
