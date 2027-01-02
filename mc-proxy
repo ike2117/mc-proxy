@@ -38,8 +38,9 @@ Container (stopping or restarting disconnects Java players and clears bans)
   build                               build the image from this folder
   pull                                download the prebuilt image (replaces your build)
 
-  update [-y]                         get updates, build, check the config, and restart
-                                      if needed (-y: without asking)
+  update [-y] [--pull]                get updates, build, check the config, and restart
+                                      if needed (-y: without asking, --pull: download
+                                      the prebuilt image instead of building)
   help                                show this help
 EOF
 }
@@ -181,10 +182,11 @@ confirm() {
 }
 
 update() {
-    yes=false
+    yes=false pull=false
     for arg in "$@"; do
         case $arg in
             -y | --yes) yes=true ;;
+            --pull) pull=true ;;
             *) bad_usage "Unknown option for update: $arg" ;;
         esac
     done
@@ -208,9 +210,56 @@ update() {
     git merge --ff-only --no-autostash --no-overwrite-ignore '@{u}' ||
         die "Could not apply the updates to this folder; git says why above. Nothing was built or restarted."
 
-    # A build takes the tag away from the old image, and Docker may then forget that image although
-    # the proxy still runs it. Another tag keeps it. Only an image that works gets it: one that
-    # has stopped or keeps crashing is not healthy, and must not replace one to roll back to.
+    settings=$(compose config mc-proxy) || die "Could not read the Compose settings. Nothing was built, pulled or restarted."
+    # Only of this service: the output also has those that it depends on.
+    policy=$(printf '%s\n' "$settings" | sed -n '/^  mc-proxy:/,/^  [^ ]/s/^    pull_policy: *//p')
+
+    # With settings for a local build or an older release, `pull` would skip the service or fetch
+    # some other image. Ask Compose, which has merged every file, including those in COMPOSE_FILE.
+    if [ "$pull" = true ]; then
+        refused="Run 'mc-proxy update' without --pull, or change that. Nothing was built, pulled or restarted."
+        release=$(compose -f docker-compose.yml config --images mc-proxy) &&
+            named=$(compose config --images mc-proxy) || die "Could not read the Compose settings. $refused"
+        case $release in
+            ghcr.io/ike2117/mc-proxy:*) ;;
+            *) die "--pull needs docker-compose.yml to name a published image, not $release. $refused" ;;
+        esac
+        case $named in
+            "$release") ;;
+            # Not without --pull either: building would put the new code under the pinned tag.
+            ghcr.io/ike2117/mc-proxy[:@]* | mc-proxy:previous | mc-proxy:running)
+                die "Your Compose settings pin $named, not $release. Remove that pin, then run 'mc-proxy update --pull' again. Nothing was built, pulled or restarted."
+                ;;
+            *) die "--pull would fetch $release, but your Compose settings name $named. $refused" ;;
+        esac
+        # Compose skips the download with `build`, `never` and, if the image is here, `missing`.
+        case $policy in
+            '' | always) ;;
+            *) die "--pull cannot be used with 'pull_policy: $policy'. $refused" ;;
+        esac
+    fi
+
+    # With `always`, or one of the newer policies such as `daily`, Compose would download again for
+    # the check and the start, and replace a build or start an image that was not checked.
+    run_pull='' up_pull=''
+    case $pull:$policy in
+        false: | false:build | false:missing | false:if_not_present | false:never) ;;
+        *)
+            up_pull='--pull never'
+            # Older versions lack this option for `run`. There the check may download again. After a
+            # download, what it has checked is still what starts, but a build would be lost.
+            if compose run --help | grep -q -e '--pull '; then
+                run_pull=$up_pull
+            elif [ "$pull" = false ]; then
+                die "With 'pull_policy: $policy', this version of Docker Compose would replace the new build with a downloaded image. Remove that setting or update Docker Compose, then run 'mc-proxy update' again. Nothing was built or restarted."
+            fi
+            ;;
+    esac
+
+    # A build or download takes the tag away from the old image, and Docker may then forget that
+    # image although the proxy still runs it. Another tag keeps it. Only an image that works gets
+    # it: one that has stopped or keeps crashing is not healthy, and must not replace one to roll
+    # back to.
     container=$(compose ps --all --quiet mc-proxy)
     if [ -n "$container" ]; then
         health=$(docker inspect --format '{{.State.Status}} {{with .State.Health}}{{.Status}}{{end}}' "$container")
@@ -222,12 +271,18 @@ update() {
         fi
     fi
 
-    # Not `docker compose pull`: a published image can be older than this source.
-    echo "==> Building the new image"
-    compose build mc-proxy || die "Build failed. The running proxy was not changed."
+    if [ "$pull" = true ]; then
+        echo "==> Downloading the prebuilt image"
+        compose pull mc-proxy || die "Download failed. The running proxy was not changed."
+    else
+        # Not `pull` by default: a published image can be older than this source.
+        echo "==> Building the new image"
+        compose build mc-proxy || die "Build failed. The running proxy was not changed."
+    fi
 
     echo "==> Checking the config with the new image"
-    compose run --rm -T mc-proxy check </dev/null || die "Config check failed. The running proxy was not changed."
+    # shellcheck disable=SC2086 # These are words.
+    compose run --rm -T $run_pull mc-proxy check </dev/null || die "Config check failed. The running proxy was not changed."
 
     image=$(compose config --images mc-proxy)
     new_image=$(docker image inspect --format '{{.Id}}' "$image")
@@ -249,11 +304,12 @@ update() {
     if [ "$fresh" = true ] && [ "$running" = true ] && [ "$yes" = false ]; then
         echo "Restarting disconnects Java players and clears all bans."
         printf 'Restart now? [y/N] '
-        answer=''
+        answer='' again='mc-proxy update'
+        [ "$pull" = false ] || again="$again --pull"
         read -r answer || echo
         case $answer in
             y | Y | yes | YES) ;;
-            *) die "The update is ready, but the old proxy is still running. Run 'mc-proxy update' again when you want to restart (or add -y)." ;;
+            *) die "The update is ready, but the old proxy is still running. Run '$again' again when you want to restart (or add -y)." ;;
         esac
     fi
 
@@ -272,7 +328,8 @@ update() {
     trap 'failed "$interrupted" 143' TERM
     if [ "$fresh" = true ]; then
         echo "==> Starting the updated proxy"
-        compose up -d --no-build mc-proxy || failed "Could not start the new container."
+        # shellcheck disable=SC2086 # These are words.
+        compose up -d --no-build $up_pull mc-proxy || failed "Could not start the new container."
     fi
     # Also when nothing has changed: an earlier update may have left a version that does not work.
     confirm
