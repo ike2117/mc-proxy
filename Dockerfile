@@ -39,21 +39,23 @@ RUN touch src/main.rs src/lib.rs \
         strip -o /mc-proxy target/release/mc-proxy; \
     else llvm-strip -o /mc-proxy "target/$(cat /target-triple)/release/mc-proxy"; fi
 
-# --- Stage 2: Stage Minimal Distroless Rootfs (nft + exact shared libs + certs + tzdata) ---
+# --- Stage 2: Stage Minimal Distroless Rootfs (nft + wg + exact shared libs + certs + tzdata) ---
 FROM alpine:3.21 AS runtime-deps
 
-RUN apk add --no-cache coreutils nftables ca-certificates tzdata
+RUN apk add --no-cache coreutils nftables wireguard-tools-wg ca-certificates tzdata
 
 RUN mkdir -p \
       /rootfs/usr/local/bin \
       /rootfs/usr/sbin \
+      /rootfs/usr/bin \
       /rootfs/etc/ssl/certs \
       /rootfs/usr/share \
       /rootfs/etc/mc-proxy/feeds \
       /rootfs/etc/mc-proxy/geoip \
       /rootfs/run/mc-proxy \
     && cp /usr/sbin/nft /rootfs/usr/sbin/nft \
-    && ldd /usr/sbin/nft \
+    && cp /usr/bin/wg /rootfs/usr/bin/wg \
+    && { ldd /usr/sbin/nft; ldd /usr/bin/wg; } \
          | awk '/=>/ {print $3} /^[[:space:]]*\// {print $1}' \
          | sort -u \
          | xargs -r -I{} cp -L --parents {} /rootfs \

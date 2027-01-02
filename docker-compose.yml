@@ -22,3 +22,5 @@ services:
       - ./run:/run/mc-proxy
     environment:
       - RUST_LOG=info
+      # Timezone of `mc-proxy attach`. The logs stay in UTC.
+      # - TZ=Europe/Berlin

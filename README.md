@@ -25,6 +25,8 @@ No port forwarding is needed at home, and your server can still see each player'
 * **Bans apply per IPv4 address.** Players sharing a household or mobile NAT share bans and limits.
 * **IPv4 only.**
 
+To see who is online and ban or kick from your terminal, run `docker compose exec mc-proxy mc-proxy attach` on the VPS ([live screen](docs/OPERATIONS.md#live-screen)).
+
 See [known limits and attack surface](docs/OPERATIONS.md#known-limits) and [untested setups](docs/OPERATIONS.md#what-has-not-been-tested).
 
 ## Where to go next
@@ -46,7 +48,7 @@ docker compose config --quiet
 docker build -t mc-proxy:test .
 ```
 
-Integration scripts live in `tests/` (`nftables.sh`, `feed-failure.sh`, `feed-scale.sh`, `ban-capacity.sh`, `slow-listing.sh`, `https-feed.sh`). CI runs the Cargo checks, image build, `nftables.sh`, `feed-failure.sh`, and `slow-listing.sh`.
+Integration scripts live in `tests/` (`nftables.sh`, `wireguard.sh`, `feed-failure.sh`, `feed-scale.sh`, `ban-capacity.sh`, `slow-listing.sh`, `https-feed.sh`). CI runs the Cargo checks, image build, `nftables.sh`, `wireguard.sh`, `feed-failure.sh`, and `slow-listing.sh`.
 
 To release, bump the version in `Cargo.toml`, `Cargo.lock`, `docker-compose.yml`, and [DEPLOYMENT.md](docs/DEPLOYMENT.md#5-get-mc-proxy), then push a tag (e.g. `v0.1.0`).
 

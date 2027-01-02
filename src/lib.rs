@@ -20,7 +20,10 @@ pub mod ratelimit;
 mod roam;
 mod signaling;
 pub mod stun;
+mod tracker;
+pub mod tui;
 pub mod udp_proxy;
+mod wireguard;
 
 use anyhow::{ensure, Result};
 use arc_swap::ArcSwap;
@@ -136,6 +139,9 @@ pub struct App {
     rates: parking_lot::Mutex<Rates>,
     udp: udp_proxy::Quota,
     metrics: metrics::Metrics,
+    tracker: tracker::Tracker,
+    wireguard: wireguard::Wireguard,
+    started: Instant,
     outages: proxy::Outages,
     pub stop: CancellationToken,
 }
@@ -181,6 +187,9 @@ impl App {
             rates,
             udp: Default::default(),
             metrics: Default::default(),
+            tracker: Default::default(),
+            wireguard: Default::default(),
+            started: Instant::now(),
             outages: Default::default(),
             stop: CancellationToken::new(),
         }))
@@ -201,7 +210,11 @@ impl App {
     }
     pub async fn reload(&self) -> Result<()> {
         let _reload = self.reload_lock.lock().await;
-        self.replace().await?;
+        if let Err(e) = self.replace().await {
+            self.tracker.event("error", None, &format!("reload: {e:#}"));
+            return Err(e);
+        }
+        self.tracker.event("reload", None, "configuration reloaded");
         // A slow disk then holds up neither bans nor reports.
         let file = self.state.load().config.feed_file();
         self.feeds.store(&file).await;
@@ -259,6 +272,9 @@ impl App {
             }
         }
         self.state.store(Arc::new(next));
+        if switched {
+            self.tracker.clear_bans();
+        }
         self.feeds.publish(loaded);
         self.grants.shrink(&self.state.load().config.limits);
         drop(reports);
@@ -316,7 +332,10 @@ impl App {
     pub async fn unban(&self, ip: Ipv4Addr) -> Result<()> {
         let _guard = self.changes.lock().await;
         ensure!(!self.stop.is_cancelled(), "proxy stopping");
-        self.state.load_full().firewall.unban_ipv4(ip).await
+        self.state.load_full().firewall.unban_ipv4(ip).await?;
+        self.tracker.unbanned(ip);
+        self.tracker.event("unban", Some(ip), "");
+        Ok(())
     }
     async fn cleanup(&self) -> Result<()> {
         if self.live_owned.load(Ordering::Acquire) {
@@ -344,6 +363,13 @@ impl App {
             .ban_ipv4(ip, Duration::from_secs(secs), reason)
             .await?;
         tracing::info!(%ip,secs,reason,"ban added");
+        let text = format!("{reason} for {}", tracker::span(secs));
+        self.tracker.event("ban", Some(ip), &text);
+        self.tracker.banned(ip, Duration::from_secs(secs), reason);
+        // The firewall lets an allowlisted address through, and a dry run blocks nobody.
+        if !s.config.dry_run && !self.immune(ip) {
+            self.tracker.disconnect(ip);
+        }
         Ok(())
     }
     async fn periodic(&self) -> Result<()> {

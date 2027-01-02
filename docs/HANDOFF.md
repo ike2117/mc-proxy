@@ -414,6 +414,9 @@ src/
 ├── main.rs            # CLI entrypoint (daemon vs admin client), signals (SIGINT/SIGTERM/SIGHUP)
 ├── config.rs          # TOML parsing, validation, and ArcSwap atomic hot-reload
 ├── admin.rs           # Local Unix-socket NDJSON server & CLI client (status/ban/unban/reload)
+├── tracker.rs         # Bounded events, ban reasons and players for the live screen
+├── wireguard.rs       # Counts connected peers of the tunnel for the live screen
+├── tui/               # `mc-proxy attach`, a separate process that uses the admin socket
 ├── bans.rs            # Bounded automatic ban batches and commit acknowledgements
 ├── proxy.rs           # TCP listener (EMFILE backoff), TCP_NODELAY/keepalive, refcounted active_tcp_ips
 ├── signaling.rs       # NetherNet HTTP signaling relay (TLS probe refusal, first request check)

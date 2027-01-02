@@ -23,6 +23,8 @@ pub struct Config {
     pub drop_legacy_ping: bool,
     #[serde(default)]
     pub allowlist_cidrs: Vec<Ipv4Net>,
+    /// The tunnel whose peers the live screen counts.
+    pub wireguard_interface: Option<String>,
     #[serde(default)]
     pub routes: HashMap<String, Backend>,
     pub default_backend: Option<Backend>,
@@ -126,6 +128,12 @@ impl Config {
             c.metrics_addr
                 .is_none_or(|a| a.ip().is_loopback() && a.port() != 0),
             "metrics must be local"
+        );
+        ensure!(
+            c.wireguard_interface
+                .as_deref()
+                .is_none_or(crate::wireguard::valid_name),
+            "wireguard_interface must name one interface"
         );
         ensure!(
             c.allowlist_cidrs.len() <= 65536 && c.udp_routes.len() <= 64,
@@ -460,6 +468,14 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn wireguard_interface_is_optional() -> Result<()> {
+        assert_eq!(Config::parse(BASE)?.wireguard_interface, None);
+        let parse = |name: &str| Config::parse(&format!("wireguard_interface='{name}'\n{BASE}"));
+        assert_eq!(parse("wg0")?.wireguard_interface.as_deref(), Some("wg0"));
+        assert!(parse("all").is_err() && parse("../wg0").is_err());
+        Ok(())
+    }
     #[test]
     fn samples_agree() -> Result<()> {
         let doc = std::fs::read_to_string("docs/HANDOFF.md")?;

@@ -16,7 +16,9 @@ use crate::{
     grants::{Candidate, Ticket},
     ppv2,
     roam::{Id, Path},
-    stun, App, RuntimeState,
+    stun,
+    tracker::Entry,
+    App, RuntimeState,
 };
 use anyhow::{ensure, Result};
 use parking_lot::Mutex;
@@ -24,11 +26,15 @@ use socket2::{Domain, Socket, Type};
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddrV4},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::{
     net::UdpSocket,
+    sync::oneshot,
     task::JoinSet,
     time::{sleep_until, Instant},
 };
@@ -315,6 +321,43 @@ impl Admission {
         true
     }
 }
+/// The entry of a session in the list of players.
+struct Player {
+    entry: Entry,
+    // Whether the backend has sent something. Before that, the client may not even exist.
+    answered: AtomicBool,
+    // Resolves when the player is kicked. Held by reply() while it runs.
+    kicked: tokio::sync::Mutex<oneshot::Receiver<()>>,
+}
+impl Player {
+    fn new(app: &App, r: &Udp, path: Path) -> Self {
+        let kind = if r.validate_stun || r.validate_raknet_magic {
+            "bedrock"
+        } else if r.require_active_tcp {
+            "voice"
+        } else {
+            "udp"
+        };
+        let (ip, port) = (*path.peer.ip(), path.peer.port());
+        let (entry, kicked) = app.tracker.join(ip, port, kind, None, &r.name);
+        Self {
+            entry,
+            // Voice chat belongs to a Java player who is listed already.
+            answered: AtomicBool::new(kind == "voice"),
+            kicked: tokio::sync::Mutex::new(kicked),
+        }
+    }
+    fn moved(&self, path: Path) {
+        self.entry.moved(*path.peer.ip(), path.peer.port());
+    }
+    /// Called for each datagram from the backend. Only the first one takes a lock.
+    fn answered(&self) {
+        if !self.answered.load(Ordering::Relaxed) {
+            self.answered.store(true, Ordering::Relaxed);
+            self.entry.show();
+        }
+    }
+}
 struct Session {
     id: Id,
     socket: UdpSocket,
@@ -331,6 +374,7 @@ struct Session {
     others: Mutex<Joins>,
     // Keeps the join valid. Resumed sessions have none.
     ticket: Option<Ticket>,
+    player: Player,
 }
 /// The join that the first datagram of a session names, on a route that requires signaling.
 fn join_name(r: &Udp, data: &[u8]) -> Option<Box<[u8]>> {
@@ -405,6 +449,7 @@ impl Session {
     async fn reply(&self, app: &Arc<App>, front: &UdpSocket) -> Result<Option<Heir>> {
         let mut buf = [0; 2049];
         let mut updates = app.reloaded.subscribe();
+        let mut kicked = self.player.kicked.lock().await;
         loop {
             let state = app.state.load_full();
             if state.config.udp_routes.get(self.id.0) != Some(&self.route) {
@@ -414,6 +459,7 @@ impl Session {
             drop(state);
             tokio::select! {
                 _ = app.stop.cancelled() => return Ok(None),
+                _ = &mut *kicked => return Ok(None),
                 changed = updates.changed() => changed?,
                 _ = sleep_until(self.deadline(ttl)) => {
                     if self.deadline(ttl) <= Instant::now() {
@@ -436,6 +482,7 @@ impl Session {
                     if !self.admission.lock().received(&buf[..n]) {
                         continue;
                     }
+                    self.player.answered();
                     *self.last.lock() = Instant::now();
                     let to = self.ticket.as_ref().and_then(|t| {
                         t.roam().received(self.id, &buf[..n], |ip| allowed(app, &self.route, ip))
@@ -616,9 +663,11 @@ impl Listener {
         let old = self.sessions.values().find(|s| s.id == id).cloned()?;
         let from = std::mem::replace(&mut *old.path.lock(), path);
         debug_assert!(from != path);
+        old.player.moved(path);
         self.sessions.remove(&from);
         if let Some(new) = self.sessions.insert(path, old.clone()) {
             *new.path.lock() = from;
+            new.player.moved(from);
             self.sessions.insert(from, new);
         }
         tracing::debug!(from = %from.peer, to = %path.peer, "UDP session moved");
@@ -648,9 +697,15 @@ impl Listener {
         // The client may have sent to another local address.
         let same = declared(&old.route, heir.path) == declared(&old.route, old.home);
         let home = if same { heir.path } else { old.home };
-        let (name, others, ticket) = match heir.ticket {
-            Some(t) => (Some(t.name().into()), Mutex::default(), Some(t)),
-            None => (old.name, old.others, old.ticket),
+        let (name, others, ticket, player) = match heir.ticket {
+            Some(t) => {
+                let player = Player::new(&self.app, &old.route, heir.path);
+                (Some(t.name().into()), Mutex::default(), Some(t), player)
+            }
+            None => {
+                old.player.moved(heir.path);
+                (old.name, old.others, old.ticket, old.player)
+            }
         };
         let id = self.next_id();
         self.start(Session {
@@ -661,6 +716,7 @@ impl Listener {
             name,
             others,
             ticket,
+            player,
             ..old
         });
     }
@@ -744,6 +800,9 @@ impl Listener {
         if let Some(sent) = self.revisit(r, path, data).await {
             return sent;
         }
+        if self.app.tracker.held(ip, path.peer.port()) {
+            return Ok(());
+        }
         let (admission, ticket) = match self.admit(&state, r, ip, data) {
             Ok(admission) => admission,
             Err(reason) => {
@@ -764,6 +823,7 @@ impl Listener {
             name: join_name(r, data),
             others: Mutex::default(),
             ticket,
+            player: Player::new(&self.app, r, path),
         };
         // A trial remembers this check.
         session.admission.lock().sent(data);

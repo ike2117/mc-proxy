@@ -48,5 +48,6 @@ jobs:
       # These run without network access. Left out: ban-capacity.sh and feed-scale.sh depend on the
       # speed of the machine, and https-feed.sh needs a server on the Internet.
       - run: tests/nftables.sh mc-proxy:test
+      - run: tests/wireguard.sh mc-proxy:test
       - run: tests/feed-failure.sh mc-proxy:test
       - run: tests/slow-listing.sh mc-proxy:test

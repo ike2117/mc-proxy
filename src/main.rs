@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use mc_proxy::{
     admin::{self, Request},
     blocklist::nftables::NftablesBlocklist,
-    config, App,
+    config, tui, App,
 };
 use std::{path::PathBuf, sync::Arc};
 use tokio::signal::unix::{signal, SignalKind};
@@ -27,6 +27,15 @@ struct Args {
 enum Command {
     /// Check the config, its databases and its local blocklists without starting the proxy
     Check,
+    /// Show events and players on a screen, and ban or kick from there
+    Attach {
+        /// Show the faces of Java players. Sends the name of each one you select to Mojang
+        #[arg(long)]
+        faces: bool,
+        /// Show times in this zone, such as Europe/Berlin, instead of the one in TZ
+        #[arg(long, value_name = "NAME")]
+        timezone: Option<String>,
+    },
     #[command(flatten)]
     Admin(Request),
 }
@@ -45,16 +54,13 @@ async fn check(path: PathBuf) -> Result<()> {
     println!("config {} is valid", path.display());
     Ok(())
 }
+fn socket(args: &Args) -> PathBuf {
+    let configured = || Some(config::Config::read(&args.config).ok()?.admin_socket);
+    let path = args.admin_socket.clone().or_else(configured);
+    path.unwrap_or_else(config::socket)
+}
 async fn admin(args: &Args, cmd: Request) -> Result<()> {
-    let path = args
-        .admin_socket
-        .clone()
-        .or_else(|| {
-            config::Config::read(&args.config)
-                .ok()
-                .map(|c| c.admin_socket)
-        })
-        .unwrap_or_else(config::socket);
+    let path = socket(args);
     let reply = admin::client(&path, cmd).await?;
     println!("{reply}");
     ensure!(reply["ok"] == true, "admin command failed");
@@ -72,6 +78,10 @@ fn main() -> Result<()> {
 async fn run(mut args: Args) -> Result<()> {
     match args.command.take() {
         Some(Command::Check) => return check(args.config).await,
+        Some(Command::Attach { faces, timezone }) => {
+            let timezone = timezone.or_else(|| std::env::var("TZ").ok());
+            return tui::attach(socket(&args), faces, timezone).await;
+        }
         Some(Command::Admin(cmd)) => return admin(&args, cmd).await,
         None => {}
     }
