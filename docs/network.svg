@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" height="452" viewBox="0 0 420 452" role="img" aria-label="Players reach mc-proxy on the VPS over TCP 25565, TCP/UDP 19132 and UDP 24454. Other traffic is dropped. mc-proxy forwards to the home server over WireGuard.">
+<style>
+text{font:13px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#e6edf3;text-anchor:middle}
+.t{font-size:15px;font-weight:600}.s{fill:#9198a1}.r{fill:#ff7b72}
+rect.box{fill:#161b22;stroke:#3d444d}
+path{fill:none;stroke-width:2}
+</style>
+<rect width="420" height="452" rx="10" fill="#0d1117"/>
+
+<rect class="box" x="20" y="20" width="230" height="46" rx="8"/>
+<text class="t" x="135" y="48">Players</text>
+<rect class="box" x="290" y="20" width="110" height="46" rx="8"/>
+<text class="t" x="345" y="48">Scanners</text>
+
+<path stroke="#3fb950" d="M135 66V176"/>
+<path stroke="#3fb950" d="M129 168l6 9 6-9"/>
+<rect x="45" y="86" width="180" height="68" rx="6" fill="#0d1117" stroke="#3d444d"/>
+<text x="135" y="105">TCP 25565 · Java</text>
+<text x="135" y="125">TCP/UDP 19132 · Bedrock</text>
+<text x="135" y="145">UDP 24454 · Voice chat</text>
+
+<path stroke="#ff7b72" stroke-dasharray="5 5" d="M345 66V148"/>
+<path stroke="#ff7b72" d="M337 152l16 16M353 152l-16 16"/>
+<text class="r" x="345" y="188">anything else</text>
+<text class="r" x="345" y="206">dropped</text>
+
+<rect class="box" x="20" y="178" width="230" height="74" rx="8" style="stroke:#58a6ff"/>
+<text class="s" x="135" y="198">Linux VPS</text>
+<text class="t" x="135" y="222">mc-proxy</text>
+<text class="s" x="135" y="241">+ nftables</text>
+
+<path stroke="#58a6ff" d="M135 252V352"/>
+<path stroke="#58a6ff" d="M129 344l6 9 6-9"/>
+<rect x="45" y="278" width="180" height="48" rx="6" fill="#0d1117" stroke="#3d444d"/>
+<text x="135" y="298">WireGuard tunnel</text>
+<text class="s" x="135" y="316">10.10.0.1 → 10.10.0.2</text>
+
+<rect class="box" x="20" y="354" width="230" height="74" rx="8"/>
+<text class="s" x="135" y="374">Your home</text>
+<text class="t" x="135" y="398">Minecraft server</text>
+<text class="s" x="135" y="417">Paper · Geyser · modded · voice</text>
+</svg>

@@ -12,23 +12,7 @@ A Rust reverse proxy for self-hosted Minecraft servers. Run it on a small Linux 
 
 People running a private or small community Minecraft server for players who know its hostname. It supports Java Edition, Bedrock through [Geyser](https://geysermc.org/) (NetherNet), and UDP voice chat mods over a [WireGuard](https://www.wireguard.com/) tunnel opened by your home server.
 
-```mermaid
-flowchart LR
-    P["Players"]
-    S["Scanners"]
-    subgraph VPS["Linux VPS"]
-        MP["mc-proxy + nftables"]
-    end
-    subgraph Home["Home server"]
-        HS["Paper / Geyser / modded / voice"]
-    end
-
-    P -->|"TCP 25565 (Java)"| MP
-    P -->|"TCP/UDP 19132 (Bedrock)"| MP
-    P -->|"UDP 24454 (Voice chat)"| MP
-    S --x|"anything else (dropped)"| MP
-    MP -->|"WireGuard (10.10.0.1 → 10.10.0.2)"| HS
-```
+<p align="center"><img src="docs/network.svg" width="420" alt="Players reach mc-proxy on a Linux VPS (TCP 25565 Java, TCP/UDP 19132 Bedrock, UDP 24454 voice chat), scanners are dropped, and mc-proxy forwards to your home server over WireGuard."></p>
 
 No port forwarding is needed at home, and your server can still see each player's real IP address via PROXY protocol v2.
 
