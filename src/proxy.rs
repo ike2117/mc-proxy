@@ -2,7 +2,9 @@ use crate::ratelimit::Capacity;
 use crate::{
     config::{Backend, Limits},
     mc_protocol::{status_end, Frame, STATUS_HEAD},
-    ppv2, signaling, App, RuntimeState,
+    ppv2, signaling,
+    tracker::Kind,
+    App, RuntimeState,
 };
 use anyhow::Result;
 use std::{
@@ -144,6 +146,9 @@ pub async fn listen(app: Arc<App>, tcp: TcpListener, route: Option<usize>) -> Re
 struct Replay<'a> {
     route: &'a Backend,
     status: bool,
+    host: String,
+    // Only a login has one.
+    name: Option<String>,
     first: Frame<517>,
     second: Frame<261>,
 }
@@ -183,16 +188,19 @@ async fn inspect<'a>(
         }
         violation
     })?;
-    let (route, status) = first.route(c)?;
+    let (route, status, host) = first.route(c)?;
     let cap = if status { 5 } else { l.max_login_start_bytes };
     let second = timeout(ms(l.post_handshake_timeout_ms), Frame::read(r, cap))
         .await
         .map_err(|_| Violation("post_timeout", 600))??;
     let name = second.validate(status)?;
     app.rates.lock().check(l, ip, name)?;
+    let name = name.map(str::to_owned);
     Ok(Replay {
         route,
         status,
+        host,
+        name,
         first,
         second,
     })
@@ -214,8 +222,9 @@ pub(crate) async fn deny(
 ) -> Result<()> {
     app.metrics.drop_one(reason);
     tracing::warn!(%ip,reason,"TCP denied");
+    app.tracker.caused("denied", ip, reason);
     if secs > 0 {
-        if let Err(e) = app.bans.submit(ip, secs).await {
+        if let Err(e) = app.bans.submit(ip, secs, reason).await {
             tracing::error!(%ip, %e, "ban failed before disconnect");
         }
     }
@@ -301,8 +310,24 @@ async fn handle(app: Arc<App>, mut client: TcpStream, peer: SocketAddrV4) -> Res
     }
     server.write_all(packets.first.raw()).await?;
     server.write_all(packets.second.raw()).await?;
+    // Listed as a player until the connection ends.
+    let name = packets.name.as_deref();
+    let player = name.map(|name| {
+        let (kind, host) = (Kind::Java, &packets.host);
+        app.tracker.join(ip, peer.port(), kind, Some(name), host)
+    });
     drop(s);
-    let answered = relay(&mut client, &mut server).await?;
+    let answered = match player {
+        Some((entry, mut kicked)) => {
+            entry.show();
+            tokio::select! {
+                biased;
+                result = relay(&mut client, &mut server) => result?,
+                _ = &mut kicked => return Ok(()),
+            }
+        }
+        None => relay(&mut client, &mut server).await?,
+    };
     if let (Some(until), true) = (fallback, answered) {
         app.rates.lock().revoke_fallback(ip, until);
     }

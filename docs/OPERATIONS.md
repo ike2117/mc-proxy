@@ -7,20 +7,76 @@ Everyday commands, logs, troubleshooting, and security limits. For initial setup
 Run from the Compose directory:
 
 ```sh
+docker compose exec mc-proxy mc-proxy attach   # live screen, see below
 docker compose exec mc-proxy mc-proxy status
 docker compose exec mc-proxy mc-proxy ban 192.0.2.40 900 manual
 docker compose exec mc-proxy mc-proxy unban 192.0.2.40
 docker compose exec mc-proxy mc-proxy reload
 ```
 
-Each prints one JSON line (`"ok":true` or `"ok":false` with truncated `error`; full text is in the log).
+Each except `attach` prints one JSON line (`"ok":true` or `"ok":false` with truncated `error`; full text is in the log). With `--human`, it prints text to read instead, and errors go to stderr. Either way, a failed command exits with a code other than 0.
+
+[`./mc-proxy`](../README.md#shortcuts) is shorter: `./mc-proxy status` adds `--human` if its output goes to a terminal. Add `--json` to get JSON there as well. If a program reads the output, it is always JSON.
 
 * `status` returns `active_tcp`, `active_udp`, `active_signaling`, `active_bans`, `external_ranges`, and `dry_run`. Counting tens of thousands of bans can take several seconds.
 * `ban` refuses allowlisted IPs unless `--force` is passed (the allowlist still wins in nftables). Manual bans disconnect active players.
 * `unban` succeeds even if the IP was not banned.
+* `stats`, `servers [OFFSET]`, `bans [OFFSET]`, `players [AFTER]`, `events [AFTER]`, `kick RUN ID` and `ban-player RUN ID SECONDS [REASON]` are what `attach` uses. All but the last read memory and never start `nft`. Lists come 100 entries at a time. For the next page of players, pass the last `id`. `run` changes with each start of the proxy, so that an ID from before a restart cannot hit somebody else. `stats` also runs `wg show INTERFACE latest-handshakes`, at most every 10 s and only if the interface exists.
 * Inspect active kernel bans and TTLs: `sudo nft list set inet mc_stealth_proxy banned_v4`.
 
-Anyone who can write to `admin_socket` (mode `600` in root-owned `run/`) controls the proxy. Protocol: NDJSON up to 1,024 bytes per line.
+Anyone who can write to `admin_socket` (mode `600` in root-owned `run/`) controls the proxy. Protocol: NDJSON, requests up to 1,024 bytes and replies up to 64 KiB per line.
+
+### Live screen
+
+`mc-proxy attach` shows events, online players and a prompt. It needs a terminal of at least 68 columns to show the players. Quitting does not stop the proxy.
+
+| Input | Effect |
+| --- | --- |
+| `ban PLAYER\|IP [TIME] [REASON]` | Ban the address, for example `ban Steve 7d griefing` (default 1 h). Bedrock and other UDP players only by IP |
+| `unban IP` | Remove a ban |
+| `kick PLAYER` | Disconnect once. They may rejoin |
+| `bans [PAGE]` | List bans with reason and time left |
+| `servers` | List each address with its routes, and whether the server answers |
+| `reload` | Apply changes you made to `config.toml` on the host |
+| `help`, `clear`, `quit` | `Ctrl-C` also quits |
+| Tab, Up/Down, PgUp/PgDn | Complete, select a player, scroll the log |
+
+* **Names are unverified.** They are what the client claims, before the server checks the account. If several players claim one name, use the `#ID` that Tab offers. A failed login also shows up as `login` and `logout`.
+* **A `?` after an address means that it can be forged.** That is the case for Bedrock and all other UDP players: the proxy cannot tell whether datagrams really come from there, and an answer from the server does not prove it. So `ban #ID` refuses them, because it might ban an innocent person. If you are sure, type the IP. Java addresses are proven by TCP.
+* Bedrock players have no name here (their login is encrypted). They appear once the server has opened a connection, not for a ping or a connection check.
+* **A name or `#ID` means the player who was listed when you began the line**, however you edit it. If they leave before you press Enter, the command is refused, and never hits somebody who took the name or ID since. The same goes for a restart of the proxy. Tab offers the same players. For somebody who joined later, clear the line and type it again.
+* A kicked Bedrock player cannot come back to the same route from the same port for 60 s, but can rejoin.
+* `WG 1/1` in the header means that 1 of 1 WireGuard peers had a handshake in the last 3 minutes, so the tunnel to your home server is up. `WG 0/1` means it is not, which takes up to 3 minutes to show. `WG down` means that the interface does not exist. Only the interface `mc-proxy` counts. If yours has another name (`wg0` in installs made with 0.1.0), set `wireguard_interface`. Peers need `PersistentKeepalive = 25` as in the guide, or an idle tunnel looks disconnected.
+* Voice chat sessions are not listed.
+* With `dry_run = true`, a `ban` is only recorded and disconnects nobody.
+* The proxy keeps the last 512 events in memory. Beyond 10 a second caused by clients, it only counts them (`skipped`). The log has everything.
+* The ban list covers bans made by this proxy since it started, not changes made with `nft` by hand. `status` counts the kernel's.
+* Times are UTC until you name your timezone, because neither the container nor SSH knows it. Uncomment `TZ` in `docker-compose.yml`, set it to an [IANA name](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) such as `America/New_York`, and run `docker compose up -d` (this restarts the proxy, which disconnects Java players and clears bans). Without a restart, use `attach --timezone America/New_York`. Daylight saving is handled, and the title of the log names the zone. Logs stay in UTC.
+* After 12 hours without a key, `attach` ends, because Docker keeps it running when your SSH connection drops.
+
+The second line shows the whole VPS, not just mc-proxy:
+
+```text
+ host: CPU 4%  RAM 212/961 MB  in 1.8 Mb/s  out 6.4 Mb/s │ servers 3/3 ok 24ms
+```
+
+* **`in` and `out`** are bits received and sent per second on the interface with the default route. Relayed game traffic counts once in each direction, because it enters and leaves the VPS. The tunnel is not added again.
+* **`UDP drops N`** appears for a minute when the kernel dropped UDP datagrams because a receive buffer was full, for any program on the VPS. See [kernel tuning](DEPLOYMENT.md#kernel-tuning).
+* **`disk N% full`** appears when less than 10% is free where Docker or `run/` is.
+* **`servers 3/3 ok 24ms`** counts the distinct addresses of Java routes, signaling routes, and `default_backend` if `strict_hostname = false`. The time is how long the slowest took to accept a TCP connection. `servers 2/3 DOWN mc.example.com` names one that does not accept. It shows that the port is open, not that players can join.
+* **`1 skipped`** counts addresses that are not checked: those where mc-proxy itself listens, because the check would get the VPS banned, those where the proxy could not find out whether it does, and any beyond the first 1,000. `servers` shows why.
+* UDP-only routes cannot be checked like this, and `servers` says so.
+* On a narrow terminal, the least important parts disappear first.
+
+The check connects to each address every 10 s and closes the connection without sending anything. **It runs only while `attach` is open**, once per open `attach`, and goes straight from the VPS to the server, so it cannot cause a ban or use up a limit of mc-proxy. See [what servers log](#what-servers-see-of-the-check).
+
+#### What servers see of the check
+
+* **Velocity** 4.4.2 with `haproxy-protocol = true` and **Geyser** 2.13.0 (build 1363) with NetherNet and a PROXY protocol whitelist log nothing at their default log levels.
+* **Paper, vanilla, Forge and others** have not been tested. They should not log a connection that closes before its first packet, but a server or plugin that logs every connection would show one line every 10 s with the address of the VPS, also with `proxy_protocol = true`, because no header is sent.
+* **Another mc-proxy** as the target would ban the VPS for 30 minutes (`malformed`), as with any port check. Add the VPS to its `allowlist_cidrs`. The same goes for a target that leads back to this mc-proxy by an address that the VPS does not have itself, such as its public one behind NAT. Addresses of its own are recognized and skipped.
+
+`mc-proxy attach --faces` also draws the skin of the selected Java player. It is off by default because it **sends the name of each Java player you select to Mojang** (`api.mojang.com`, `sessionserver.mojang.com`, `textures.minecraft.net`). The `attach` process asks, never the proxy, and keeps the last 256 answers until you quit. Your terminal needs 24-bit color.
 
 ## Reload and restart
 
@@ -89,6 +145,8 @@ docker compose logs mc-proxy | grep 'TCP denied'
 | `backend unreachable` | TCP connect failed (`target`, `error`, rate-limited 1/min/target) |
 | `no local port for backend` | Ephemeral port exhaustion (`target`, rate-limited 1/min/target) |
 | `ban added` | Manual ban |
+| `WireGuard status unavailable` | `WG ?` on the live screen: the container lacks `NET_ADMIN`, or `wg` failed. Logged once |
+| `player kicked` | `kick` (`ip`, `name`) |
 | `ban failed before disconnect` / `automatic bans rejected` / `automatic ban batch failed` | Kernel ban failed—check set capacity and `nft` |
 | `configuration reloaded` / `reload failed` | Reload result |
 | `blocklist downloaded` / `blocklist download failed` | Feed fetch result |

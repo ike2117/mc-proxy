@@ -2525,3 +2525,285 @@ async fn an_unreachable_backend_is_logged_once() -> Result<()> {
     assert!(lines[0].contains(&target.to_string()) && lines[0].contains("refused"));
     Ok(())
 }
+async fn data(s: &Server, request: Request) -> Result<serde_json::Value> {
+    let mut reply = client(&s.sock, request).await?;
+    assert_eq!(reply["ok"], true, "{reply}");
+    Ok(reply["data"].take())
+}
+/// Waits for this many listed players.
+async fn players(s: &Server, count: usize) -> Result<Vec<serde_json::Value>> {
+    for _ in 0..400 {
+        let list = data(s, Request::Players { after: 0 }).await?;
+        if list["total"] == count {
+            return Ok(list["players"].as_array().cloned().unwrap_or_default());
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    anyhow::bail!("expected {count} players")
+}
+async fn run(s: &Server) -> Result<u32> {
+    let stats = data(s, Request::Stats).await?;
+    Ok(u32::try_from(stats["run"].as_u64().unwrap_or(0))?)
+}
+async fn kinds(s: &Server) -> Result<Vec<String>> {
+    let list = data(s, Request::Events { after: 0 }).await?;
+    let list = list["events"].as_array().cloned().unwrap_or_default();
+    let kinds = list.iter().filter_map(|e| e["kind"].as_str());
+    Ok(kinds.map(Into::into).collect())
+}
+async fn closed(c: &mut TcpStream) -> Result<()> {
+    let result = timeout(WAIT, c.read(&mut [0])).await?;
+    assert!(matches!(result, Ok(0) | Err(_)));
+    Ok(())
+}
+#[tokio::test]
+async fn java_players_are_listed_and_kicked() -> Result<()> {
+    let s = Server::run("").await?;
+    let (_status, _b) = s
+        .accept(&[handshake(HOST, 1), vec![1, 0]].concat(), &s.backend)
+        .await?;
+    let (mut c, mut b) = s.login().await?;
+    let (mut other, mut other_b) = s.login().await?;
+    let list = players(&s, 2).await?;
+    assert_eq!(
+        (&list[0]["name"], &list[0]["kind"]),
+        (&"Player".into(), &"java".into())
+    );
+    assert_eq!(list[0]["route"], HOST);
+    let id = list[0]["id"].as_u64().unwrap_or(0);
+    let run = run(&s).await?;
+    // The number is from before a restart.
+    let old = Request::Kick {
+        run: run.wrapping_add(1),
+        id,
+    };
+    assert_eq!(client(&s.sock, old).await?["ok"], false);
+    data(&s, Request::Kick { run, id }).await?;
+    closed(&mut c).await?;
+    closed(&mut b).await?;
+    players(&s, 1).await?;
+    assert_eq!(
+        client(&s.sock, Request::Kick { run, id }).await?["ok"],
+        false
+    );
+    other.write_all(b"live").await?;
+    assert_eq!(timeout(WAIT, other_b.read_u32()).await??, 0x6c697665);
+    let stats = data(&s, Request::Stats).await?;
+    assert_eq!((&stats["java"], &stats["bedrock"]), (&1.into(), &0.into()));
+    assert_eq!(kinds(&s).await?, ["login", "login", "kick", "logout"]);
+    s.close().await
+}
+#[tokio::test]
+async fn a_java_player_is_banned_by_id() -> Result<()> {
+    let s = Server::run("").await?;
+    let (mut c, _b) = s.login().await?;
+    let list = players(&s, 1).await?;
+    let ban = |run| Request::BanPlayer {
+        run,
+        id: list[0]["id"].as_u64().unwrap_or(0),
+        ttl_secs: 60,
+        reason: "rude".into(),
+    };
+    let run = run(&s).await?;
+    assert_eq!(client(&s.sock, ban(run ^ 1)).await?["ok"], false);
+    data(&s, ban(run)).await?;
+    closed(&mut c).await?;
+    let bans = data(&s, Request::Bans { offset: 0 }).await?;
+    assert_eq!(bans["bans"][0]["ip"], "127.0.0.1");
+    s.close().await
+}
+#[tokio::test]
+async fn a_manual_ban_disconnects_unless_nothing_is_blocked() -> Result<()> {
+    for (extra, ends) in [
+        ("", true),
+        ("dry_run=true", false),
+        ("allowlist_cidrs=['127.0.0.1/32']", false),
+    ] {
+        let s = Server::run(extra).await?;
+        let (mut c, mut b) = s.login().await?;
+        players(&s, 1).await?;
+        let ban = Request::Ban {
+            ip: Ipv4Addr::LOCALHOST,
+            ttl_secs: 60,
+            reason: "rude\x1b[2J".into(),
+            force: true,
+        };
+        data(&s, ban).await?;
+        let bans = data(&s, Request::Bans { offset: 0 }).await?;
+        assert_eq!(
+            (&bans["total"], &bans["bans"][0]["reason"]),
+            (&1.into(), &"rude?[2J".into())
+        );
+        if ends {
+            closed(&mut b).await?;
+            closed(&mut c).await?;
+        } else {
+            c.write_all(b"live").await?;
+            assert_eq!(timeout(WAIT, b.read_u32()).await??, 0x6c697665);
+        }
+        let ip = Ipv4Addr::LOCALHOST;
+        data(&s, Request::Unban { ip }).await?;
+        assert_eq!(data(&s, Request::Stats).await?["bans"], 0);
+        s.close().await?;
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn automatic_bans_are_listed_with_their_reason() -> Result<()> {
+    let s = Server::run("").await?;
+    s.denied(&login("unknown", "Player"), true).await?;
+    let bans = data(&s, Request::Bans { offset: 0 }).await?;
+    assert_eq!(bans["bans"][0]["reason"], "hostname");
+    assert_eq!(kinds(&s).await?, ["denied", "ban"]);
+    s.app.reload().await?;
+    fs::write(&s.path, "invalid = [")?;
+    assert!(s.app.reload().await.is_err());
+    assert_eq!(kinds(&s).await?, ["denied", "ban", "reload", "error"]);
+    s.close().await
+}
+#[tokio::test]
+async fn a_long_player_list_fits_a_reply() -> Result<()> {
+    let s = Server::run("[limits]\nusername_login_burst=500\nlogin_burst=500").await?;
+    let mut open = Vec::new();
+    for _ in 0..130 {
+        open.push(s.login().await?);
+    }
+    assert_eq!(players(&s, 130).await?.len(), 100);
+    let rest = data(&s, Request::Players { after: 100 }).await?;
+    assert_eq!(rest["players"].as_array().map(Vec::len), Some(30));
+    s.close().await
+}
+#[tokio::test]
+async fn bedrock_players_are_listed_once_answered_and_stay_away_after_a_kick() -> Result<()> {
+    let (s, c, b, addr) = udp(false, false).await?;
+    let mut buf = [0; 128];
+    c.send(&OPEN).await?;
+    let (_, peer) = timeout(WAIT, b.recv_from(&mut buf)).await??;
+    // The address may be forged until the backend answers, and even then.
+    players(&s, 0).await?;
+    // Anybody gets an answer to a ping. Only an open connection makes a player.
+    for (reply, count) in [(&b"\x1c pong"[..], 0), (&b"\x84 frames"[..], 1)] {
+        b.send_to(reply, peer).await?;
+        timeout(WAIT, c.recv(&mut buf)).await??;
+        players(&s, count).await?;
+    }
+    let list = players(&s, 1).await?;
+    assert_eq!(
+        (&list[0]["kind"], &list[0]["name"]),
+        (&"bedrock".into(), &serde_json::Value::Null)
+    );
+    let id = list[0]["id"].as_u64().unwrap_or(0);
+    let run = run(&s).await?;
+    // The address may be somebody else's.
+    let ban = Request::BanPlayer {
+        run,
+        id,
+        ttl_secs: 60,
+        reason: String::new(),
+    };
+    let refused = client(&s.sock, ban).await?;
+    let error = refused["error"].as_str().unwrap_or("");
+    assert!(error.contains("can be forged"), "{refused}");
+    assert_eq!(data(&s, Request::Stats).await?["bans"], 0);
+    data(&s, Request::Kick { run, id }).await?;
+    players(&s, 0).await?;
+    c.send(&OPEN).await?;
+    assert!(timeout(QUIET, b.recv(&mut buf)).await.is_err());
+    // Anyone else can still join.
+    let other = UdpSocket::bind(LOCAL).await?;
+    other.send_to(&OPEN, addr).await?;
+    timeout(WAIT, b.recv(&mut buf)).await??;
+    s.close().await
+}
+#[tokio::test]
+async fn a_ban_keeps_a_udp_player_away_only_while_it_lasts() -> Result<()> {
+    let (s, c, b, _) = udp(false, false).await?;
+    let mut buf = [0; 128];
+    c.send(&OPEN).await?;
+    let (_, peer) = timeout(WAIT, b.recv_from(&mut buf)).await??;
+    b.send_to(b"\x84 frames", peer).await?;
+    players(&s, 1).await?;
+    let ip = Ipv4Addr::LOCALHOST;
+    let ban = Request::Ban {
+        ip,
+        ttl_secs: 60,
+        reason: String::new(),
+        force: false,
+    };
+    data(&s, ban).await?;
+    players(&s, 0).await?;
+    data(&s, Request::Unban { ip }).await?;
+    // From the same port, and at once.
+    c.send(&OPEN).await?;
+    // The backend has read the first request already, so this is the new one.
+    let n = timeout(WAIT, b.recv(&mut buf)).await??;
+    assert!(buf[..n].ends_with(&OPEN));
+    s.close().await
+}
+/// Runs an admin command as its users do. Returns whether it succeeded, and what it printed.
+async fn cli(s: &Server, args: &[&str]) -> Result<(bool, String, String)> {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_mc-proxy"));
+    command.arg("--admin-socket").arg(&s.sock).args(args);
+    let out = timeout(Duration::from_secs(10), command.output()).await??;
+    let text = |bytes| String::from_utf8_lossy(bytes).into_owned();
+    Ok((out.status.success(), text(&out.stdout), text(&out.stderr)))
+}
+#[tokio::test]
+async fn admin_commands_print_json_unless_a_person_reads() -> Result<()> {
+    let s = Server::run("dry_run=true").await?;
+    let (ok, out, error) = cli(&s, &["status"]).await?;
+    let json: serde_json::Value = serde_json::from_str(&out)?;
+    assert!(
+        ok && json["ok"] == true && out.contains("\"active_bans\":0"),
+        "{out}"
+    );
+    assert_eq!((out.lines().count(), &error[..]), (1, ""));
+    let (ok, out, error) = cli(&s, &["status", "--human"]).await?;
+    assert!(
+        ok && out.starts_with("Mode: dry run (nobody is banned)\n"),
+        "{out}"
+    );
+    assert_eq!(error, "");
+    let (ok, out, _) = cli(&s, &["--human", "ban", "192.0.2.1", "60", "rude"]).await?;
+    assert!(ok);
+    let text = "Banned 192.0.2.1 for 1m (reason: rude).\nDry run is on, so the ban is only recorded and nobody is blocked.\n";
+    assert_eq!(out, text);
+    // After `--`, options are words.
+    for reason in ["--json", "--human"] {
+        let args = ["--human", "ban", "192.0.2.1", "60", "--", reason];
+        let (ok, out, _) = cli(&s, &args).await?;
+        assert!(ok && out.contains(&format!("(reason: {reason})")), "{out}");
+    }
+    // Both fail, and say so in their own place.
+    let (ok, out, error) = cli(&s, &["kick", "1", "1"]).await?;
+    assert!(!ok && out.contains("\"ok\":false"), "{out}");
+    assert_eq!(error.trim(), "Error: admin command failed");
+    let (ok, out, error) = cli(&s, &["--human", "kick", "1", "1"]).await?;
+    assert_eq!((ok, &out[..]), (false, ""));
+    assert_eq!(error, "Error: the proxy has restarted since, look again\n");
+    s.close().await
+}
+#[tokio::test]
+async fn servers_follow_the_config_and_are_left_alone() -> Result<()> {
+    let s = Server::run("[default_backend]\ntarget='127.0.0.1:9'").await?;
+    let list = data(&s, Request::Servers { offset: 0 }).await?;
+    // Nobody gets to the default backend as long as hostnames must be known.
+    let target = s.backend.local_addr()?.to_string();
+    let java = serde_json::json!({
+        "names": [HOST], "more": 0, "target": target, "udp": false, "own": false
+    });
+    let expected = serde_json::json!({ "total": 1, "tcp": 1, "servers": [java] });
+    assert_eq!(list, expected);
+    let raw = fs::read_to_string(&s.path)?;
+    let udp = "[[udp_routes]]\nname='v'\nlisten_addr='127.0.0.1:1'\ntarget='127.0.0.1:2'\nrequire_active_tcp=true\n";
+    fs::write(&s.path, format!("strict_hostname=false\n{raw}"))?;
+    s.app.reload().await?;
+    let list = data(&s, Request::Servers { offset: 0 }).await?;
+    assert_eq!(list["servers"][1]["names"][0], "default_backend");
+    assert_eq!(list["servers"][1]["target"], "127.0.0.1:9");
+    fs::write(&s.path, format!("{raw}{udp}"))?;
+    assert!(s.app.reload().await.is_err());
+    assert_eq!(data(&s, Request::Servers { offset: 0 }).await?["total"], 2);
+    assert!(timeout(QUIET, s.backend.accept()).await.is_err());
+    s.close().await
+}

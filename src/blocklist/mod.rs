@@ -4,6 +4,7 @@ use crate::config::Config;
 use anyhow::Result;
 use async_trait::async_trait;
 use std::{net::Ipv4Addr, time::Duration};
+use tokio::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ipv4Range {
@@ -53,14 +54,17 @@ pub trait Blocklist: Send + Sync {
     ) -> Result<()>;
     /// Fails with `Full` when no slot is free.
     async fn ban_ipv4(&self, ip: Ipv4Addr, ttl: Duration, reason: &str) -> Result<()>;
-    /// Returns the number of entries committed, in order, starting at index zero.
-    /// A short count means no slot was free for the next entry.
-    async fn ban_batch(&self, entries: &[(Ipv4Addr, Duration)]) -> Result<usize> {
+    /// Commits entries in order, starting at index zero. Returns for each one when its
+    /// transaction began, which is at most moments before its time runs.
+    /// A short list means no slot was free for the next entry.
+    async fn ban_batch(&self, entries: &[(Ipv4Addr, Duration)]) -> Result<Vec<Instant>> {
         anyhow::ensure!(entries.len() <= crate::bans::BATCH);
+        let mut begun = Vec::with_capacity(entries.len());
         for &(ip, ttl) in entries {
+            begun.push(Instant::now());
             self.ban_ipv4(ip, ttl, "automatic").await?;
         }
-        Ok(entries.len())
+        Ok(begun)
     }
     async fn unban_ipv4(&self, ip: Ipv4Addr) -> Result<()>;
     async fn active_ban_count(&self) -> Result<usize>;

@@ -1,6 +1,6 @@
 [package]
 name = "mc-proxy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 
@@ -23,7 +23,11 @@ socket2 = { version = "0.5", features = ["all"] }
 anyhow = "1"
 lru = "0.12"
 parking_lot = "0.12"
-nix = { version = "0.30", features = ["net", "uio"] }
+nix = { version = "0.30", features = ["fs", "net", "uio"] }
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+png = "0.18"
+base64 = "0.22"
+tz-rs = "0.7.3"
 
 [dev-dependencies]
 tempfile = "3"

@@ -136,7 +136,7 @@ cd mc-proxy
 docker compose pull
 ```
 
-All remaining commands on the VPS run from this directory. If `docker` says permission denied, put `sudo` in front of it. (Image: `ghcr.io/ike2117/mc-proxy:0.1.0` for AMD64 and ARM64. To build locally instead, see [Build from source](#build-from-source).)
+All remaining commands on the VPS run from this directory. If `docker` says permission denied, put `sudo` in front of it. (Image: `ghcr.io/ike2117/mc-proxy:0.2.0` for AMD64 and ARM64. To build locally instead, see [Build from source](#build-from-source).)
 
 ## 6. Write the config
 
@@ -461,7 +461,9 @@ docker compose up -d                              # only if check passed
 
 Your `config/config.toml` is not touched. Check [CONFIGURATION.md](CONFIGURATION.md) if `check` reports unknown options.
 
-To roll back, pin the previous `image:` in `docker-compose.override.yml` (without `pull_policy`) and run `docker compose up -d --no-build`. Remove the pin before the next upgrade.
+`./mc-proxy update` does all this, always with `docker compose build`, and then waits until the new proxy is healthy. It keeps the last working image as `mc-proxy:previous`.
+
+To roll back, pin the previous `image:` in `docker-compose.override.yml` and run `docker compose up -d --no-build`. If you [build from source](#build-from-source), this replaces the `image:` there, and `pull_policy` has to go as well. Put both back before the next upgrade, or remove the pin if there were none.
 
 #### Once, if your copy tracks `config.toml`
 

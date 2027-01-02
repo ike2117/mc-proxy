@@ -19,7 +19,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::Notify,
-    time::{sleep, timeout},
+    time::{sleep, timeout, Instant},
 };
 
 const WAIT: Duration = Duration::from_secs(2);
@@ -62,7 +62,7 @@ impl Blocklist for Firewall {
     async fn ban_ipv4(&self, _: Ipv4Addr, _: Duration, _: &str) -> Result<()> {
         anyhow::bail!("expected automatic batch")
     }
-    async fn ban_batch(&self, entries: &[(Ipv4Addr, Duration)]) -> Result<usize> {
+    async fn ban_batch(&self, entries: &[(Ipv4Addr, Duration)]) -> Result<Vec<Instant>> {
         assert_eq!(entries, &[(Ipv4Addr::LOCALHOST, Duration::from_secs(1800))]);
         self.batch.notify_one();
         anyhow::ensure!(
@@ -70,7 +70,7 @@ impl Blocklist for Firewall {
             "simulated batch error"
         );
         self.release.notified().await;
-        Ok(entries.len())
+        Ok(vec![Instant::now(); entries.len()])
     }
     async fn unban_ipv4(&self, _: Ipv4Addr) -> Result<()> {
         Ok(())
@@ -509,8 +509,8 @@ impl Blocklist for Crowded {
         }
         Ok(())
     }
-    async fn ban_batch(&self, entries: &[(Ipv4Addr, Duration)]) -> Result<usize> {
-        Ok(self.take(entries.len()))
+    async fn ban_batch(&self, entries: &[(Ipv4Addr, Duration)]) -> Result<Vec<Instant>> {
+        Ok(vec![Instant::now(); self.take(entries.len())])
     }
     async fn unban_ipv4(&self, _: Ipv4Addr) -> Result<()> {
         Ok(())

@@ -32,6 +32,7 @@ proxy_protocol = true
 | `strict_hostname` | bool | `true` | same | `true` bans unknown hostnames. `false` sends them to `default_backend` |
 | `drop_legacy_ping` | bool | `true` | same | Ban 1.6 legacy pings (`FE`, `FE 01`, `FE 01 FA`). Fallback pings after an unanswered status are excused |
 | `allowlist_cidrs` | CIDRs | `[]` | `["127.0.0.1/32", "192.168.0.0/16", "10.10.0.0/24"]` | Max 65,536. Bypasses bans, blocklists, GeoIP, kernel rate limits, and voice chat TCP gating |
+| `wireguard_interface` | name | none | unset | Tunnel whose peers the [live screen](OPERATIONS.md#live-screen) counts. Unset means `mc-proxy`, and nothing is shown if that does not exist. Set `"wg0"` for installs made with 0.1.0 |
 
 Example: metrics on, and your home LAN and tunnel never banned.
 
@@ -278,15 +279,20 @@ And `config/feeds/local_blocklist.txt`, which must exist before you reload:
 ## CLI and environment
 
 ```text
-mc-proxy [--config FILE] [--admin-socket PATH] [COMMAND]
+mc-proxy [--config FILE] [--admin-socket PATH] [--human] [COMMAND]
 ```
 
 | Flag / Command | Meaning |
 | --- | --- |
 | `--config FILE` | Config path (default `config.toml`; image uses `/etc/mc-proxy/config.toml`) |
 | `--admin-socket PATH` | Override socket path for admin commands |
+| `--human` | Let admin commands print text to read, not JSON. Errors then go to stderr only. The text may change between versions, so scripts should read the JSON |
 | `check` | Validate config, enabled GeoIP DBs, and local blocklists without starting (exit 0/1/2) |
+| `attach [--faces] [--timezone NAME]` | [Live screen](OPERATIONS.md#live-screen) with events, players and commands. `--faces` sends the names of selected Java players to Mojang. `--timezone` overrides `TZ` |
 | `status` | Print runtime counters as JSON |
+| `stats`, `servers [OFFSET]`, `bans [OFFSET]`, `players [AFTER]`, `events [AFTER]` | Print quick counters, configured servers, bans, players, or recent events as JSON |
+| `kick RUN ID` | Disconnect a player. `players` shows both numbers |
+| `ban-player RUN ID SECONDS [REASON]` | Ban the current IP of a Java player |
 | `reload` | Reload config, GeoIP DBs, and due blocklists |
 | `ban IP SECONDS [REASON] [--force]` | Ban IP (`1..=31536000` s; default reason `manual`; `--force` overrides allowlist check) |
 | `unban IP` | Remove ban |
@@ -295,12 +301,14 @@ mc-proxy [--config FILE] [--admin-socket PATH] [COMMAND]
 | Env var | Default | Meaning |
 | --- | --- | --- |
 | `RUST_LOG` | `info` | Log level (`info,mc_proxy=debug` logs per-connection `TCP closed`) |
-| `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` | unset | Outgoing proxy for blocklist downloads only |
+| `TZ` | `UTC` | Timezone of the times in `attach` and `events --human`, as an IANA name such as `Europe/Berlin`. Logs are always UTC |
+| `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` | unset | Outgoing proxy for blocklist downloads and `attach --faces` only |
 
 Examples, run from the `mc-proxy` directory:
 
 ```sh
 docker compose run --rm mc-proxy check                          # test the config
+docker compose exec mc-proxy mc-proxy attach                    # live screen
 docker compose exec mc-proxy mc-proxy status                    # show counters
 docker compose exec mc-proxy mc-proxy reload                    # apply config changes
 docker compose exec mc-proxy mc-proxy ban 192.0.2.40 3600 spam  # ban for one hour

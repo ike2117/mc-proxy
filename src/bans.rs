@@ -1,6 +1,7 @@
 //! Hold each rejected TCP socket until the batch containing its IP commits.
 use crate::{
     blocklist::{Full, RECLAIM, RETRIES},
+    tracker::span,
     App,
 };
 use anyhow::{ensure, Result};
@@ -16,6 +17,7 @@ pub(crate) const BATCH: usize = 128;
 struct Request {
     ip: Ipv4Addr,
     ttl: Duration,
+    reason: &'static str,
     reply: oneshot::Sender<bool>,
 }
 pub(crate) struct Bans {
@@ -32,13 +34,14 @@ impl Default for Bans {
     }
 }
 impl Bans {
-    pub async fn submit(&self, ip: Ipv4Addr, secs: u64) -> Result<()> {
+    pub async fn submit(&self, ip: Ipv4Addr, secs: u64, reason: &'static str) -> Result<()> {
         ensure!((1..=31536000).contains(&secs), "invalid ban TTL");
         let (reply, rx) = oneshot::channel();
         self.tx
             .try_send(Request {
                 ip,
                 ttl: Duration::from_secs(secs),
+                reason,
                 reply,
             })
             .map_err(|_| anyhow::anyhow!("ban queue unavailable"))?;
@@ -133,10 +136,18 @@ async fn commit(app: &App, requests: &[Request]) -> Result<Vec<Ipv4Addr>> {
         return Ok(vec![]);
     }
     let entries: Vec<_> = unique.into_iter().collect();
-    let committed = state.firewall.ban_batch(&entries).await?;
+    let begun = state.firewall.ban_batch(&entries).await?;
+    let committed = begun.len();
     ensure!(committed <= entries.len());
     if committed > 0 {
         tracing::info!(count = committed, "automatic bans committed");
+    }
+    for (&(ip, ttl), begun) in entries.iter().zip(begun) {
+        let request = requests.iter().find(|r| r.ip == ip && r.ttl == ttl);
+        let reason = request.map_or("", |r| r.reason);
+        app.tracker.banned(ip, begun + ttl, reason);
+        let text = format!("{reason} for {}", span(ttl.as_secs()));
+        app.tracker.caused("ban", ip, &text);
     }
     Ok(entries[committed..].iter().map(|e| e.0).collect())
 }
@@ -154,13 +165,14 @@ mod tests {
             queue.tx.try_send(Request {
                 ip: Ipv4Addr::from(i as u32),
                 ttl: Duration::from_secs(1),
+                reason: "test",
                 reply,
             })?;
         }
-        assert!(queue.submit(Ipv4Addr::LOCALHOST, 1).await.is_err());
+        assert!(queue.submit(Ipv4Addr::LOCALHOST, 1, "test").await.is_err());
         let idle = Bans::default();
         let before = tokio::time::Instant::now();
-        assert!(idle.submit(Ipv4Addr::LOCALHOST, 1).await.is_err());
+        assert!(idle.submit(Ipv4Addr::LOCALHOST, 1, "test").await.is_err());
         assert!(before.elapsed() >= Duration::from_secs(8));
         Ok(())
     }
@@ -175,6 +187,7 @@ mod tests {
             app.bans.tx.try_send(Request {
                 ip: Ipv4Addr::from(0xc0000200 + i as u32),
                 ttl: Duration::from_secs(60),
+                reason: "test",
                 reply,
             })?;
             replies.push(rx);

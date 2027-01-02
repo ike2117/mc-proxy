@@ -1,7 +1,7 @@
 use super::*;
 use crate::feeds::MAX_ENTRIES;
 use parking_lot::Mutex;
-use std::{collections::HashMap, time::Instant};
+use std::collections::HashMap;
 #[derive(Default)]
 struct State {
     allow: Vec<Ipv4Range>,

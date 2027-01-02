@@ -140,7 +140,8 @@ impl Frame<517> {
             .map_err(|_| Violation("handshake_timeout", 300))?
     }
 
-    pub fn route<'a>(&self, c: &'a Config) -> Parsed<(&'a Backend, bool)> {
+    /// Returns the backend, whether this is a status request and the hostname that was used.
+    pub fn route<'a>(&self, c: &'a Config) -> Parsed<(&'a Backend, bool, String)> {
         let mut data = self.payload()?;
         let protocol = varint(&mut data)?;
         let host = normalize(string(&mut data)?);
@@ -165,7 +166,7 @@ impl Frame<517> {
         {
             return Err(Violation("version", 1800));
         }
-        Ok((backend, state == 1))
+        Ok((backend, state == 1, host))
     }
 }
 impl Frame<261> {

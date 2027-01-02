@@ -1,0 +1,333 @@
+#!/bin/sh
+# Shortcuts for running mc-proxy with Docker Compose. See `mc-proxy help`.
+set -eu
+
+usage() {
+    cat <<'EOF'
+Usage: mc-proxy [COMMAND] [ARGS]
+
+Run with no command to open the live screen (options: --faces, --timezone NAME).
+
+Live screen and admin
+  attach [--faces] [--timezone NAME]  open the live screen
+                                      (--faces sends Java names to Mojang)
+  status                              show connections, bans and blocklist ranges
+  stats                               quick summary (players, bans, uptime, WireGuard)
+  reload                              apply config changes without restarting
+  ban IP SECONDS [REASON] [--force]   ban an IP address (--force: even if allowlisted)
+  unban IP                            remove a ban
+  bans [OFFSET]                       list the bans made by the proxy
+  players [AFTER]                     list connected players
+  kick RUN ID                         disconnect a player (both numbers: see 'players')
+  ban-player RUN ID SECONDS [REASON]  ban a Java player's IP (see 'players')
+  events [AFTER]                      list recent events
+  servers [OFFSET]                    list the servers the proxy forwards to
+
+  Lists show up to 100 entries. For more, OFFSET is how many to skip, and AFTER
+  is the last player ID or event number you have seen.
+  These commands print JSON with --json, or when the output is not a terminal.
+
+Container (stopping or restarting disconnects Java players and clears bans)
+  start [OPTIONS]                     start the proxy
+  stop                                stop the proxy
+  restart                             restart the proxy
+  down                                stop the proxy and remove its container
+  logs [OPTIONS]                      show the logs (for example: mc-proxy logs -f)
+  check                               check the config file
+  version                             show the version of the running proxy
+  build                               build the image from this folder
+  pull                                download the prebuilt image (replaces your build)
+
+  update [-y]                         get updates, build, check the config, and restart
+                                      if needed (-y: without asking)
+  help                                show this help
+EOF
+}
+
+die() {
+    echo "mc-proxy: $*" >&2
+    exit 1
+}
+
+bad_usage() {
+    echo "mc-proxy: $*" >&2
+    echo "Run 'mc-proxy help' to see all commands." >&2
+    exit 2
+}
+
+need_docker() {
+    command -v docker >/dev/null 2>&1 || die "Docker is not installed or not in your PATH."
+    docker compose version >/dev/null 2>&1 || die "Docker Compose is missing. Install the Compose plugin and try again."
+    if ! error=$(docker info 2>&1 >/dev/null); then
+        echo "$error" >&2
+        die "Cannot reach Docker. Check that it is running (you may need sudo)."
+    fi
+}
+
+compose() {
+    docker compose "$@"
+}
+
+# Runs a subcommand of the binary in the running container.
+admin() {
+    compose exec -T mc-proxy mc-proxy "$@" </dev/null
+}
+
+# Likewise, with text to read on a terminal, and JSON otherwise or with --json.
+report() {
+    human=false literal=false
+    [ -t 1 ] && human=true
+    for arg in "$@"; do
+        shift
+        case $literal:$arg in
+            false:--json) human=false ;;
+            *)
+                # What follows is no option, such as a reason.
+                [ "$arg" != -- ] || literal=true
+                set -- "$@" "$arg"
+                ;;
+        esac
+    done
+    # A proxy from before an update may not know --human. Ask in a way that changes nothing, so
+    # that the command itself is never sent twice.
+    if [ "$human" = true ] && admin --human --version >/dev/null 2>&1; then
+        set -- --human "$@"
+    fi
+    admin "$@"
+}
+
+# Succeeds if the container runs the current image with the current Compose settings.
+up_to_date() {
+    [ "$running" = true ] && [ "$old_image" = "$new_image" ] && [ "$old_hash" = "$new_hash" ]
+}
+
+# Asks Docker something that changes nothing, for at most 10 seconds. SIGKILL cannot be ignored,
+# and both coreutils and BusyBox know -s.
+ask() {
+    timeout -s KILL 10 docker "$@"
+}
+
+# Ends a failed update. Rolling back is up to the user, because the cause may be the config.
+failed() {
+    echo "mc-proxy: $1" >&2
+    echo "To see why, run 'mc-proxy logs'." >&2
+    # Unlike `inspect`, this succeeds when there is no such image.
+    previous=$(ask image ls --quiet --no-trunc mc-proxy:previous 2>/dev/null) || previous=unknown
+    if [ "$previous" = unknown ]; then
+        echo "Docker did not say whether an earlier working image is saved. Once it answers, run" >&2
+        echo "'docker image ls mc-proxy:previous'. The steps below need that image." >&2
+    fi
+    if [ -n "$previous" ] && [ "$previous" != "$new_image" ]; then
+        cat >&2 <<'EOF'
+To go back to the last working version:
+1. Make docker-compose.override.yml (create it if needed) contain this. Replace an
+   image line that is there, and remove a pull_policy line. Note what they were.
+     services:
+       mc-proxy:
+         image: mc-proxy:previous
+2. Run 'mc-proxy start --no-build'.
+Before the next update, undo step 1: put back what you replaced and removed.
+EOF
+    else
+        echo "No earlier working image is saved, so there is none to roll back to." >&2
+    fi
+    exit "${2:-1}"
+}
+
+# Prints the status of the container, when it started and its health, if it has a health check.
+look() {
+    container=$(ask compose ps --all --quiet mc-proxy) || return
+    if [ -z "$container" ]; then
+        echo removed
+        return
+    fi
+    ask inspect --format '{{.State.Status}} {{.State.StartedAt}} {{with .State.Health}}{{.Status}}{{end}}' "$container"
+}
+
+# Waits until the proxy is healthy and has run for 10 seconds without a restart, or for 20 if it
+# has no health check. Ends the update if that does not happen within 2 minutes. Docker checks a
+# new container every 5 seconds, or after 30 in versions before 25.
+confirm() {
+    echo "==> Waiting for the proxy to become healthy (up to 2 minutes)"
+    begun=$(date +%s) since=$begun first=''
+    while :; do
+        # Taken before the look, and `since` after it, so that a slow answer does not count.
+        asked=$(date +%s)
+        state=$(look 2>/dev/null) || state='unknown, Docker did not answer'
+        # shellcheck disable=SC2086 # These are words.
+        set -- $state
+        case $1:${3-} in
+            running:unhealthy) failed "The proxy is running, but fails its health check." ;;
+            running:*)
+                if [ -z "$first" ]; then
+                    first=$2 since=$(date +%s)
+                elif [ "$first" != "$2" ]; then
+                    failed "The proxy crashed, and Docker has restarted it."
+                fi
+                ;;
+            restarting:*) failed "The proxy crashed, and Docker is restarting it." ;;
+            exited:* | dead:* | removed:*) failed "The proxy has stopped." ;;
+            # Created, paused or unknown, which is no time that it has run.
+            *) first='' ;;
+        esac
+        [ $(($(date +%s) - begun)) -lt 120 ] ||
+            failed "The proxy was not seen to work within 2 minutes (last state: $state). It may still be starting."
+        case $1:${3-} in
+            running:healthy) [ $((asked - since)) -lt 10 ] || return 0 ;;
+            running:) [ $((asked - since)) -lt 20 ] || return 0 ;;
+        esac
+        sleep 1
+    done
+}
+
+update() {
+    yes=false
+    for arg in "$@"; do
+        case $arg in
+            -y | --yes) yes=true ;;
+            *) bad_usage "Unknown option for update: $arg" ;;
+        esac
+    done
+    command -v git >/dev/null 2>&1 || die "git is not installed or not in your PATH."
+    need_docker
+
+    # Version 0.1.0 kept the config in git, and a plain pull would remove it.
+    if git ls-files --error-unmatch config/config.toml >/dev/null 2>&1; then
+        die "git still tracks config/config.toml here. Follow 'Once, if your copy tracks config.toml' in docs/DEPLOYMENT.md first, so that your config is not overwritten."
+    fi
+    # Building would put the new code under the tag of the old release.
+    for file in docker-compose.override.yml docker-compose.override.yaml; do
+        if [ -f "$file" ] && grep -Eq "^[[:space:]]*image:[[:space:]]*[\"']?(ghcr\.io/ike2117/mc-proxy|mc-proxy:(previous|running))" "$file"; then
+            die "$file pins an older image (maybe from a rollback). Remove that 'image:' line, or put back what was there before, then run 'mc-proxy update' again."
+        fi
+    done
+
+    echo "==> Downloading updates"
+    git fetch || die "Could not download updates. Nothing was built or restarted."
+    # Not `git pull`: it overwrites an ignored file, such as your config, that upstream starts to track.
+    git merge --ff-only --no-autostash --no-overwrite-ignore '@{u}' ||
+        die "Could not apply the updates to this folder; git says why above. Nothing was built or restarted."
+
+    # A build takes the tag away from the old image, and Docker may then forget that image although
+    # the proxy still runs it. Another tag keeps it. Only an image that works gets it: one that
+    # has stopped or keeps crashing is not healthy, and must not replace one to roll back to.
+    container=$(compose ps --all --quiet mc-proxy)
+    if [ -n "$container" ]; then
+        health=$(docker inspect --format '{{.State.Status}} {{with .State.Health}}{{.Status}}{{end}}' "$container")
+        if [ "$health" = 'running healthy' ]; then
+            docker image tag "$(docker inspect --format '{{.Image}}' "$container")" mc-proxy:running ||
+                echo "mc-proxy: Warning: could not save the image of the running proxy." >&2
+        else
+            echo "The proxy is not healthy (or has just started), so its image is not saved for a rollback."
+        fi
+    fi
+
+    # Not `docker compose pull`: a published image can be older than this source.
+    echo "==> Building the new image"
+    compose build mc-proxy || die "Build failed. The running proxy was not changed."
+
+    echo "==> Checking the config with the new image"
+    compose run --rm -T mc-proxy check </dev/null || die "Config check failed. The running proxy was not changed."
+
+    image=$(compose config --images mc-proxy)
+    new_image=$(docker image inspect --format '{{.Id}}' "$image")
+    new_hash=$(compose config --hash mc-proxy)
+    new_hash=${new_hash##* }
+    container=$(compose ps --all --quiet mc-proxy)
+    running=false old_image='' old_hash=''
+    if [ -n "$container" ]; then
+        running=$(docker inspect --format '{{.State.Running}}' "$container")
+        old_image=$(docker inspect --format '{{.Image}}' "$container")
+        old_hash=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$container")
+    fi
+
+    fresh=true done="Updated. The proxy is running."
+    if up_to_date; then
+        fresh=false done="Already up to date. Nothing was restarted."
+    fi
+
+    if [ "$fresh" = true ] && [ "$running" = true ] && [ "$yes" = false ]; then
+        echo "Restarting disconnects Java players and clears all bans."
+        printf 'Restart now? [y/N] '
+        answer=''
+        read -r answer || echo
+        case $answer in
+            y | Y | yes | YES) ;;
+            *) die "The update is ready, but the old proxy is still running. Run 'mc-proxy update' again when you want to restart (or add -y)." ;;
+        esac
+    fi
+
+    # The last image that was seen to work, which may be older than the one being replaced.
+    good=$(docker image inspect --format '{{.Id}}' mc-proxy:running 2>/dev/null) || good=''
+    if [ "$fresh" = true ] && [ -n "$good" ] && [ "$good" != "$new_image" ]; then
+        if docker image tag "$good" mc-proxy:previous; then
+            echo "Saved the last working image as mc-proxy:previous, in case you need to roll back."
+        else
+            echo "mc-proxy: Warning: could not save the old image as mc-proxy:previous. Continuing without it." >&2
+        fi
+    fi
+
+    interrupted="Interrupted, so it is not known whether the proxy works. Nothing was undone. Check 'mc-proxy status'."
+    trap 'echo; failed "$interrupted" 130' INT
+    trap 'failed "$interrupted" 143' TERM
+    if [ "$fresh" = true ]; then
+        echo "==> Starting the updated proxy"
+        compose up -d --no-build mc-proxy || failed "Could not start the new container."
+    fi
+    # Also when nothing has changed: an earlier update may have left a version that does not work.
+    confirm
+    trap - INT TERM
+    echo "$done"
+}
+
+main() {
+    # Find the Compose files next to this script, also when it is run through a symlink.
+    self=$(readlink -f -- "$0") || die "Could not find the location of $0."
+    cd -- "$(dirname -- "$self")"
+    # Provenance data holds the build time, which would make every rebuild look like a change.
+    export BUILDX_NO_DEFAULT_ATTESTATIONS=1
+
+    # Flags for the live screen may come without the word `attach`.
+    case ${1-} in
+        '' | --faces | --timezone | --timezone=*) set -- attach "$@" ;;
+    esac
+    command=$1
+    shift
+
+    case $command in
+        help | -h | --help) usage ;;
+        update) update "$@" ;;
+        attach)
+            need_docker
+            compose exec mc-proxy mc-proxy attach "$@"
+            ;;
+        status | stats | reload | ban | unban | bans | players | kick | ban-player | events | servers)
+            need_docker
+            report "$command" "$@"
+            ;;
+        version)
+            need_docker
+            admin --version "$@"
+            ;;
+        check)
+            need_docker
+            compose run --rm mc-proxy check "$@"
+            ;;
+        start)
+            need_docker
+            compose up -d "$@" mc-proxy
+            ;;
+        stop | restart | logs | build | pull)
+            need_docker
+            compose "$command" "$@" mc-proxy
+            ;;
+        down)
+            need_docker
+            compose down "$@"
+            ;;
+        *) bad_usage "Unknown command: $command" ;;
+    esac
+}
+
+# One line, so that the shell does not read on after `update` has replaced this file.
+main "$@"; exit
