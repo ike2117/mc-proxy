@@ -80,7 +80,7 @@ When Tier 2 flags an offending IP:
 
 1. **Allowlist Check:** If the IP is in `allowlist_cidrs`, log a warning and close normally—**never ban**.
 2. **Dry-Run Check:** If `dry_run == true`, log the violation and close normally without touching `nftables`.
-3. **Ban First, Close Second:** Insert the IP into Tier 1 `nftables` (`banned_v4`) with its TTL **before** dropping the userspace socket. Because the `output` hook drops outbound `FIN`/`RST` to banned IPs, the client receives zero disconnect signal.
+3. **Ban First, Close Second:** Insert the IP into Tier 1 `nftables` (`banned_v4`) with its TTL **before** dropping the userspace socket. Because the `output` hook drops outbound `FIN`/`RST` to banned IPs, the client receives zero disconnect signal. Then end all tracked sessions of the committed addresses, before the lock on ban changes is released, with one pass over the players per batch.
 4. **No Raw SYN or Raw UDP Auto-Bans:** Only ban IPs after they complete a TCP 3-way handshake (never auto-ban from stateless UDP or raw SYN packets).
 
 ---
@@ -145,6 +145,7 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 
 * **Inspection Boundary:** Inspect the initial **Handshake packet** (`packet_id == 0x00`) and the **first post-handshake packet** (pre-encryption). Do not MITM or decrypt post-login traffic.
 * **Legacy Ping (`0xFE`):** Distinguish legacy pings from valid modern Handshake lengths of 254, 382 and 510 bytes under the same handshake deadline. If a legacy ping is detected and `drop_legacy_ping == true`, silently drop + ban. With the flag disabled, close unsupported legacy pings without banning. The vanilla client (checked in the bytecode of 1.8.9 to 26.4.1) sends `FE 01 FA` on a new connection whenever a status connection ends without a status response, also after its own read timeout of 30 seconds. So every valid status request excuses one legacy ping from its address for 45 seconds, which is taken back at the end of a connection that carried a complete status response (valid lengths, the first in at most 3 bytes, and packet ID, tracked without buffering more than its first 7 bytes), and so does a connection that is dropped for lack of capacity. Note it before the client can see the failure. The table is an LRU of `max_ratelimit_entries` addresses with at most `status_burst` pings each, also right after a reload lowers it. An answer takes back only its own ping, or one left over if another client has used that, and nothing if its own made room for newer ones. Only `FE`, `FE 01` and `FE 01 FA` are legacy pings. Any other `0xFE` prefix goes through normal frame validation and its bans.
+* **Silent Ping:** Client mods such as CraftPresence open a status connection during the game and may send nothing on it. After the GeoIP check and before waiting for data, note whether the address has a login or transfer connection. If it has, and the connection then ends or times out without a single byte, close it without a ban (`silent_ping`), charge it to the status ping rate, and excuse one legacy ping as above. If that rate is used up, ban as usual. There is no grace period after a logout. The handshake deadline covers the whole first packet and does not start again after the first byte.
 * **VarInt Framing:** Read length-prefixed VarInt (max 5 bytes). If declared length > `max_handshake_bytes` (default `512`) or VarInt is malformed, silently drop + ban.
 * **Valid `next_state`:** Accept `1` (Status), `2` (Login), and `3` (Transfer, MC 1.20.5+). Any other value -> silently drop + ban.
 * **Protocol Version Range Filtering:** Each route (and `default_backend`) supports an optional `allowed_protocol_range = [min, max]`. If configured and the handshake's `protocol_version` falls outside `[min, max]`, silently drop + ban.
@@ -170,6 +171,7 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 | Kernel SYN Throttle (Per-IP, `nftables`) | `10 / 3s` (burst `15`) | Silent drop excess SYNs (no ban) |
 | Kernel UDP Throttle (Per-IP, `nftables`) | `1000 / s` (burst `2000`) | Silent drop excess UDP packets (no ban) |
 | Handshake Read Timeout | `2500 ms` | Silent drop + **5m** ban |
+| No Data While a Java Player Is Connected (Per-IP) | Status ping rate | Close (no ban); beyond the rate, ban as above or as malformed |
 | Post-Handshake Stall Timeout | `2000 ms` | Silent drop + **10m** ban |
 | Backend Connect Timeout | `2000 ms` | Fail fast & close client socket (no ban). Log the target at most once a minute per backend, for at most 256 backends at a time |
 | Legacy Ping After an Unanswered Status Request | `45 s`, one per request | Close (no ban) |

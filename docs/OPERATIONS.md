@@ -19,7 +19,7 @@ Each except `attach` prints one JSON line (`"ok":true` or `"ok":false` with trun
 [`./mc-proxy`](../README.md#shortcuts) is shorter: `./mc-proxy status` adds `--human` if its output goes to a terminal. Add `--json` to get JSON there as well. If a program reads the output, it is always JSON.
 
 * `status` returns `active_tcp`, `active_udp`, `active_signaling`, `active_bans`, `external_ranges`, and `dry_run`. Counting tens of thousands of bans can take several seconds.
-* `ban` refuses allowlisted IPs unless `--force` is passed (the allowlist still wins in nftables). Manual bans disconnect active players.
+* `ban` refuses allowlisted IPs unless `--force` is passed (the allowlist still wins in nftables). It disconnects active players.
 * `unban` succeeds even if the IP was not banned.
 * `stats`, `servers [OFFSET]`, `bans [OFFSET]`, `players [AFTER]`, `events [AFTER]`, `kick RUN ID` and `ban-player RUN ID SECONDS [REASON]` are what `attach` uses. All but the last read memory and never start `nft`. Lists come 100 entries at a time. For the next page of players, pass the last `id`. `run` changes with each start of the proxy, so that an ID from before a restart cannot hit somebody else. `stats` also runs `wg show INTERFACE latest-handshakes`, at most every 10 s and only if the interface exists.
 * Inspect active kernel bans and TTLs: `sudo nft list set inet mc_stealth_proxy banned_v4`.
@@ -97,7 +97,7 @@ On `SIGTERM`/`SIGINT`, mc-proxy removes its socket and `inet mc_stealth_proxy` t
 
 ## Reasons and bans
 
-Violations log `TCP denied` with a `reason`. Bans apply to all proxy ports for that IPv4 (never SSH or other host ports) and drop packets from active connections too. Allowlisted IPs and `dry_run = true` never ban.
+Violations log `TCP denied` with a `reason`. Bans apply to all proxy ports for that IPv4 (never SSH or other host ports) and disconnect everybody who plays from it. Allowlisted IPs and `dry_run = true` never ban or disconnect.
 
 | Reason | Cause | Ban |
 | --- | --- | --- |
@@ -113,6 +113,7 @@ Violations log `TCP denied` with a `reason`. Bans apply to all proxy ports for t
 | `post_timeout` | Second packet timed out | 10 min |
 | `concurrent` | Too many unfinished handshakes | 10 min on 4th consecutive |
 | `handshake_timeout` | First packet timed out | 5 min |
+| `silent_ping` | Connection without any data while a Java player is connected from the same IP | none |
 | `geo` | Country or ASN filter | `ban_ttl_secs` (default 1 h) |
 | `name_rate` | Too many logins for one username | none |
 | `signaling_request` | Non-join HTTP request on signaling port | 30 min |
@@ -122,7 +123,11 @@ Violations log `TCP denied` with a `reason`. Bans apply to all proxy ports for t
 | `signaling_http` | Faulty or ambiguous HTTP framing | none |
 | `signaling_idle`, `signaling_closed` | Nothing sent or closed early | none |
 
-When a Java backend is down, newer clients fall back to a 1.6 legacy ping after getting no status reply; mc-proxy excuses one fallback ping per unanswered request for 45 seconds. UDP and raw SYN packets never trigger bans.
+When a Java backend is down, newer clients fall back to a 1.6 legacy ping after getting no status reply; mc-proxy excuses one fallback ping per unanswered request for 45 seconds.
+
+Some client mods, such as CraftPresence, ping the server during the game and sometimes send nothing. `silent_ping` closes such a connection without a ban if a Java player is connected from that IP when the proxy, after the GeoIP check, begins to wait for its data. Each one counts as a status ping. Beyond `status_per_10s` and `status_burst`, without a player, or after the first byte, the usual bans apply (`handshake_timeout`, or `malformed` if the client closes).
+
+UDP and raw SYN packets never trigger bans.
 
 **Metrics-only reasons:** `global` (global conn cap), `signaling_tls` (normal HTTPS probe), `signaling_ufrag` (unreadable ICE names), `signaling_grant` (UDP check without grant), `stun`/`raknet` (invalid first UDP packet), `udp_policy` (no active Java TCP or geo-blocked), `udp_limit` (session cap hit), `udp_moved` (old path or second local address), `udp_size`/`udp_receive` (>2,048 B or recv error), `ban_wait_expired`.
 

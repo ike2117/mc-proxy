@@ -136,7 +136,7 @@ cd mc-proxy
 docker compose pull
 ```
 
-All remaining commands on the VPS run from this directory. If `docker` says permission denied, put `sudo` in front of it. (Image: `ghcr.io/ike2117/mc-proxy:0.2.0` for AMD64 and ARM64. To build locally instead, see [Build from source](#build-from-source).)
+All remaining commands on the VPS run from this directory. If `docker` says permission denied, put `sudo` in front of it. (Image: `ghcr.io/ike2117/mc-proxy:0.2.1` for AMD64 and ARM64. To build locally instead, see [Build from source](#build-from-source).)
 
 ## 6. Write the config
 

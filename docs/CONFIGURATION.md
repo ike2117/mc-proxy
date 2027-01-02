@@ -161,14 +161,14 @@ All fields are optional; defaults fit a small server. Limits are `1..=86400000` 
 
 | Option | Default | Action | Meaning |
 | --- | --- | --- | --- |
-| `handshake_timeout_ms` | `2500` | Ban | First packet deadline |
+| `handshake_timeout_ms` | `2500` | Ban | First packet deadline. A [silent ping](OPERATIONS.md#reasons-and-bans) of a player is only closed |
 | `post_handshake_timeout_ms` | `2000` | Ban | Second packet deadline |
 | `backend_connect_timeout_ms` | `2000` | Close | Backend connect timeout (also signaling) |
 | `max_handshake_bytes` | `512` (max) | Ban | Max first packet bytes |
 | `max_login_start_bytes` | `256` (max) | Ban | Max login packet bytes |
 | `global_conn_per_sec` | `150` | Close | Global new conn/s and burst per TCP plane |
 | `max_concurrent_handshakes_per_ip` | `4` | Close, then ban | Unfinished handshakes per IP |
-| `status_per_10s`, `status_burst` | `5`, `8` | Ban | Status pings per IP |
+| `status_per_10s`, `status_burst` | `5`, `8` | Ban | Status pings per IP, including silent ones |
 | `login_per_60s`, `login_burst` | `3`, `5` | Ban | Logins per IP |
 | `username_login_per_60s`, `username_login_burst` | `5`, `8` | Close | Logins per username (any IP) |
 | `max_ratelimit_entries` | `65536` (max) | — | Cap per limiter table (oldest evicted) |

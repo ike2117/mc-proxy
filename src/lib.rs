@@ -376,7 +376,7 @@ impl App {
         self.tracker.banned(ip, begun + ttl, reason);
         // The firewall lets an allowlisted address through, and a dry run blocks nobody.
         if !s.config.dry_run && !self.immune(ip) {
-            self.tracker.disconnect(ip);
+            self.tracker.disconnect(&[ip]);
         }
         Ok(())
     }
