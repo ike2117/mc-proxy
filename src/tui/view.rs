@@ -1,19 +1,19 @@
 //! Draws the screen.
 use super::{
     faces::Face,
-    servers::{millis, summary, Checked, Summary},
+    servers::{millis, summary, Checks, Summary},
     zone::Zone,
     Entry, Screen,
 };
 use crate::{
-    tracker::{span, Player},
+    tracker::{span, Kind, Player},
     wireguard::Tunnel,
 };
 use ratatui::{
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
+    widgets::{Block, List, ListItem, ListState, Paragraph},
     Frame,
 };
 
@@ -34,24 +34,24 @@ const BLANK: [&[u8; 8]; 8] = [
 
 fn color(kind: &str) -> Color {
     match kind {
-        "ban" | "error" | "kick" | "✗" => Color::Red,
+        "ban" | "error" | "kick" | "DOWN" => Color::Red,
         "denied" => Color::Yellow,
-        "login" | "ok" | "unban" | "✓" => Color::Green,
+        "login" | "ok" | "unban" => Color::Green,
         "reload" => Color::Cyan,
         _ => Color::DarkGray,
     }
 }
 /// A part of a status line, and how important it is.
 type Part = (u8, Span<'static>);
-/// Joins as many parts as fit, without the least important ones.
-fn fit(mut parts: Vec<Part>, width: u16) -> Line<'static> {
-    let wide = |parts: &[Part]| parts.iter().map(|(_, span)| span.width()).sum::<usize>();
-    while parts.len() > 1 && wide(&parts) > width.into() {
-        let least = parts.iter().enumerate().min_by_key(|(_, (rank, _))| *rank);
-        let Some((index, _)) = least else { break };
+fn wide(parts: &[Part]) -> usize {
+    parts.iter().map(|(_, span)| span.width()).sum()
+}
+/// Takes out the least important part.
+fn drop_least(parts: &mut Vec<Part>) {
+    let least = parts.iter().enumerate().min_by_key(|(_, (rank, _))| *rank);
+    if let Some((index, _)) = least {
         parts.remove(index);
     }
-    Line::from_iter(parts.into_iter().map(|(_, span)| span))
 }
 /// Connected and configured peers.
 fn tunnel(tunnel: Tunnel) -> Span<'static> {
@@ -91,9 +91,19 @@ fn header(s: &Screen, width: u16) -> Line<'static> {
         (4, format!("  Bans {}", stats.bans).into()),
     ];
     parts.extend(stats.wireguard.map(|t| (7, tunnel(t))));
-    let up = format!("  up {}", span(stats.uptime_secs));
-    parts.push((1, up.dark_gray()));
-    fit(parts, width)
+    let width = usize::from(width);
+    while parts.len() > 1 && wide(&parts) > width {
+        drop_least(&mut parts);
+    }
+    // The uptime goes to the right edge, if there is room.
+    let up = format!("up {}", span(stats.uptime_secs));
+    let gap = width.saturating_sub(wide(&parts) + up.len());
+    let mut spans: Vec<_> = parts.into_iter().map(|(_, span)| span).collect();
+    if gap >= 2 {
+        spans.push(" ".repeat(gap).into());
+        spans.push(up.dark_gray());
+    }
+    Line::from(spans)
 }
 fn bits(rate: u64) -> String {
     let (unit, name) = match rate {
@@ -113,39 +123,77 @@ fn memory((used, total): (u64, u64)) -> String {
     let (a, b, c, d) = (used / 10, used % 10, total / 10, total % 10);
     format!("  RAM {a}.{b}/{c}.{d} GB")
 }
-fn servers(list: &[Checked]) -> Option<Span<'static>> {
+/// Whether the servers can be reached, in at most that many columns if it is a problem.
+fn reachable(checks: &Checks, width: usize) -> Option<Span<'static>> {
     let Summary {
         up,
         all,
+        skipped,
         slowest,
         down,
-    } = summary(list);
-    let text = match down {
-        _ if all == 0 => return None,
-        None => return Some(format!("  servers {up}/{all} ✓ {}", millis(slowest)).green()),
-        Some(name) => format!("  servers {up}/{all} ✗ {name:.30}"),
+    } = summary(checks);
+    let more = match (all, skipped) {
+        (0, 0) => return None,
+        (0, n) => return Some(format!("servers {n} skipped").yellow()),
+        (_, 0) => String::new(),
+        (_, n) => format!(", {n} skipped"),
+    };
+    let Some(name) = down else {
+        let time = millis(slowest);
+        return Some(format!("servers {up}/{all} ok {time}{more}").green());
     };
     // A second one that is down is in the count, and in the list that the command shows.
-    Some(text.red())
+    let before = format!("servers {up}/{all} DOWN ");
+    let room = width.saturating_sub(before.len() + more.len());
+    let name = if name.len() > room {
+        format!("{name:.*}..", room.saturating_sub(2))
+    } else {
+        name
+    };
+    Some(format!("{before}{name}{more}").red())
 }
-/// The load of the host, and whether its servers can be reached.
-fn status(s: &Screen, width: u16) -> Line<'static> {
+/// What there is to say about the host.
+fn host(s: &Screen) -> Vec<Part> {
     let load = &s.system;
     let mut parts: Vec<Part> = Vec::new();
     let cpu = load.cpu_percent.map(|n| format!("  CPU {n}%"));
     parts.extend(cpu.map(|text| (4, text.into())));
     parts.extend(load.memory.map(|m| (3, memory(m).into())));
     let network = load.network;
-    let network = network.map(|(down, up)| format!("  ↓ {}  ↑ {}", bits(down), bits(up)));
+    let network = network.map(|(down, up)| format!("  in {}  out {}", bits(down), bits(up)));
     parts.extend(network.map(|text| (2, text.into())));
     if load.dropped > 0 {
         parts.push((7, format!("  UDP drops {}", load.dropped).red()));
     }
     let disk = load.disk_full.map(|n| format!("  disk {n}% full"));
     parts.extend(disk.map(|text| (6, text.red())));
-    let servers = s.servers.as_deref().and_then(servers);
-    parts.extend(servers.map(|servers| (8, servers)));
-    fit(parts, width)
+    parts
+}
+/// The load of the host, and whether its servers can be reached, which matters most.
+fn status(s: &Screen, width: u16) -> Line<'static> {
+    const LABEL: &str = " host:";
+    const BETWEEN: &str = " │ ";
+    let width = usize::from(width);
+    let servers = s.servers.as_ref();
+    let servers = servers.and_then(|checks| reachable(checks, width.saturating_sub(1)));
+    let taken = servers.as_ref().map_or(0, |s| s.width() + 3);
+    let mut parts = host(s);
+    // Each part starts with two spaces, and one of the first is not shown.
+    while !parts.is_empty() && LABEL.len() + wide(&parts) - 1 + taken > width {
+        drop_least(&mut parts);
+    }
+    let mut spans = Vec::new();
+    if let Some((_, first)) = parts.first_mut() {
+        first.content = first.content[1..].to_owned().into();
+        spans.push(LABEL.dark_gray());
+    }
+    spans.extend(parts.into_iter().map(|(_, span)| span));
+    if let Some(servers) = servers {
+        let before = if spans.is_empty() { " " } else { BETWEEN };
+        spans.push(before.dark_gray());
+        spans.push(servers);
+    }
+    Line::from(spans)
 }
 /// The lines that an entry takes at this width.
 fn lines(entry: &Entry, zone: &Zone, width: usize) -> Vec<Line<'static>> {
@@ -193,15 +241,18 @@ fn log(f: &mut Frame, area: Rect, s: &mut Screen) {
     shown.reverse();
     f.render_widget(Paragraph::new(shown), inner);
 }
+/// The name or the address, with a question mark if that may be forged.
 fn title(p: &Player) -> String {
-    p.name.clone().unwrap_or_else(|| p.ip.to_string())
+    let doubt = if p.kind.proven() { "" } else { "?" };
+    let ip = || format!("{}{doubt}", p.ip);
+    p.name.clone().unwrap_or_else(ip)
 }
 fn players(f: &mut Frame, area: Rect, s: &Screen) {
     let row = |p: &Player| {
-        let (sign, color) = match p.kind.as_str() {
-            "java" => ("J", Color::Green),
-            "bedrock" => ("B", Color::Blue),
-            _ => ("U", Color::DarkGray),
+        let (sign, color) = match p.kind {
+            Kind::Java => ("J", Color::Green),
+            Kind::Bedrock => ("B", Color::Blue),
+            Kind::Voice | Kind::Udp => ("U", Color::DarkGray),
         };
         ListItem::new(Line::from(vec![
             Span::styled(format!("{sign} "), color),
@@ -209,9 +260,11 @@ fn players(f: &mut Frame, area: Rect, s: &Screen) {
             format!("{:>10}", span(p.secs)).dark_gray(),
         ]))
     };
+    // One color for the whole row. Otherwise each part keeps its own, as a darker block.
+    let highlight = Style::new().fg(Color::Reset).bg(Color::Reset).reversed();
     let list = List::new(s.players.iter().map(row))
         .block(Block::bordered().title(format!(" Players ({}) ", s.players.len())))
-        .highlight_style(Style::new().reversed());
+        .highlight_style(highlight);
     let index = (!s.players.is_empty()).then_some(s.selected);
     let mut state = ListState::default().with_selected(index);
     f.render_stateful_widget(list, area, &mut state);
@@ -230,7 +283,10 @@ fn blank() -> Face {
     BLANK.map(|row| row.map(|shade| [(shade - b'0') * 25; 3]))
 }
 fn card(f: &mut Frame, area: Rect, s: &Screen) {
-    let block = Block::bordered();
+    let mut block = Block::bordered();
+    if s.selected().is_some_and(|p| !p.kind.proven()) {
+        block = block.title(" Address not verified ".yellow());
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
     let Some(player) = s.selected() else {
@@ -243,7 +299,10 @@ fn card(f: &mut Frame, area: Rect, s: &Screen) {
     let known = name.zip(s.faces.as_ref()).and_then(|(n, f)| f.known(n));
     let face = known.map_or_else(|| picture(&blank()), picture);
     f.render_widget(Paragraph::new(face), left);
-    let name = name.map_or_else(|| format!("{} #{}", player.kind, player.id), Into::into);
+    let name = name.map_or_else(
+        || format!("{} #{}", player.kind.name(), player.id),
+        Into::into,
+    );
     let info = vec![
         Line::from(name).bold(),
         Line::from(format!("online {}", span(player.secs))),
@@ -252,15 +311,22 @@ fn card(f: &mut Frame, area: Rect, s: &Screen) {
     ];
     f.render_widget(Paragraph::new(info), right);
 }
+/// The keys, in as many words as fit.
+fn hint(busy: bool, width: u16) -> &'static str {
+    const HINTS: [&str; 4] = [
+        " Keys: Tab complete, Up/Down player, PgUp/PgDn log. Type help for commands.",
+        " Keys: Tab complete, Up/Down, PgUp/PgDn, type help",
+        " Keys: Tab, type help",
+        " Type help",
+    ];
+    let hints = if busy { &[" Working..."][..] } else { &HINTS };
+    let mut fitting = hints.iter().filter(|h| h.len() <= width.into());
+    fitting.next().copied().unwrap_or_default()
+}
 fn prompt(f: &mut Frame, area: Rect, s: &Screen) {
-    let hint = if s.busy {
-        " working... "
-    } else {
-        " help | Tab completes | Up/Down player | PgUp/PgDn log "
-    };
-    let block = Block::new().borders(Borders::TOP).title(hint);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+    let [above, inner] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    f.render_widget(Paragraph::new(hint(s.busy, area.width).dark_gray()), above);
     // Keep the cursor in sight.
     let room = usize::from(inner.width.saturating_sub(3));
     let skip = s.cursor.saturating_sub(room);
@@ -307,7 +373,7 @@ mod tests {
         },
         *,
     };
-    use ratatui::{backend::TestBackend, Terminal};
+    use ratatui::{backend::TestBackend, style::Modifier, Terminal};
 
     fn screen() -> Screen {
         let mut s = Screen::default();
@@ -346,7 +412,7 @@ mod tests {
             "01:01:01 login    Steve (192.0.2.9)",
             "Players (2)",
             "J Steve ",
-            "B 192.0.2.2",
+            "B 192.0.2.2? ",
             "▀▀▀▀▀▀▀▀ online 1m 30s",
         ] {
             assert!(all.contains(text), "{text}\n{all}");
@@ -361,11 +427,11 @@ mod tests {
             configured,
         };
         for (tunnel, text) in [
-            (None, "Bans 12  up"),
-            (Some(peers(1, 1)), "Bans 12  WG 1/1  up"),
-            (Some(peers(0, 1)), "Bans 12  WG 0/1  up"),
-            (Some(Tunnel::Down), "Bans 12  WG down  up"),
-            (Some(Tunnel::Unknown), "Bans 12  WG ?  up"),
+            (None, "Bans 12   "),
+            (Some(peers(1, 1)), "Bans 12  WG 1/1   "),
+            (Some(peers(0, 1)), "Bans 12  WG 0/1   "),
+            (Some(Tunnel::Down), "Bans 12  WG down   "),
+            (Some(Tunnel::Unknown), "Bans 12  WG ?   "),
         ] {
             let mut s = screen();
             s.stats = s.stats.map(|stats| Stats {
@@ -374,8 +440,25 @@ mod tests {
             });
             let header = rows(&mut s, 80, 24)?.swap_remove(0);
             assert!(header.contains(text), "{header}");
+            assert!(header.ends_with("  up 0s"), "{header}");
         }
         Ok(())
+    }
+    #[test]
+    fn the_tunnel_has_a_color_for_each_state() {
+        let peers = |connected, configured| Tunnel::Peers {
+            connected,
+            configured,
+        };
+        for (state, color) in [
+            (peers(2, 2), Color::Green),
+            (peers(1, 2), Color::Yellow),
+            (Tunnel::Unknown, Color::Yellow),
+            (peers(0, 2), Color::Red),
+            (Tunnel::Down, Color::Red),
+        ] {
+            assert_eq!(tunnel(state).style.fg, Some(color), "{state:?}");
+        }
     }
     fn loaded() -> Screen {
         let mut s = screen();
@@ -392,20 +475,86 @@ mod tests {
     fn the_second_line_shows_the_host_and_its_servers() -> anyhow::Result<()> {
         let mut s = loaded();
         let line = |s: &mut Screen, width| anyhow::Ok(rows(s, width, 24)?.swap_remove(1));
-        let text = "  CPU 4%  RAM 212/961 MB  ↓ 1.8 Mb/s  ↑ 6.4 Mb/s  servers 2/2 ✓ 24ms";
+        let text = " host: CPU 4%  RAM 212/961 MB  in 1.8 Mb/s  out 6.4 Mb/s │ servers 2/2 ok 24ms";
         assert_eq!(line(&mut s, 80)?.trim_end(), text);
-        // Traffic goes first, and a problem stays.
-        let text = "  CPU 4%  RAM 212/961 MB  servers 2/2 ✓ 24ms";
-        assert_eq!(line(&mut s, 60)?.trim_end(), text);
+        // To the last column, and then traffic goes first.
+        assert_eq!(line(&mut s, 78)?, text);
+        let text = " host: CPU 4%  RAM 212/961 MB │ servers 2/2 ok 24ms";
+        assert_eq!(line(&mut s, 77)?.trim_end(), text);
+        let shown = s.servers.take();
+        let text = " host: CPU 4%  RAM 212/961 MB";
+        assert_eq!(line(&mut s, 40)?.trim_end(), text);
+        s.servers = shown;
+        // A problem stays.
         s.system.dropped = 12;
         s.system.disk_full = Some(95);
         s.servers = Some(checked(Some(3), None));
-        let text = "  UDP drops 12  disk 95% full  servers 1/2 ✗ c.example.com";
-        assert_eq!(line(&mut s, 60)?.trim_end(), text);
-        assert_eq!(
-            line(&mut s, 35)?.trim_end(),
-            "  servers 1/2 ✗ c.example.com"
-        );
+        for (width, text) in [
+            (
+                76,
+                " host: CPU 4%  UDP drops 12  disk 95% full │ servers 1/2 DOWN c.example.com",
+            ),
+            (60, " host: UDP drops 12 │ servers 1/2 DOWN c.example.com"),
+            (51, " servers 1/2 DOWN c.example.com"),
+            (31, " servers 1/2 DOWN c.example.com"),
+            (30, " servers 1/2 DOWN c.example..."),
+        ] {
+            assert_eq!(line(&mut s, width)?.trim_end(), text, "{width}");
+        }
+        s.system = System::default();
+        let text = " servers 1/2 DOWN c.example.com";
+        assert_eq!(line(&mut s, 80)?.trim_end(), text);
+        Ok(())
+    }
+    #[test]
+    fn what_was_not_checked_is_counted() {
+        let skipped = |list, unlisted| {
+            let part = reachable(&Checks { list, unlisted }, 80);
+            part.map(|span| span.content.into_owned())
+        };
+        let list = checked(Some(3), Some(24)).list;
+        let text = "servers 2/2 ok 24ms, 200 skipped";
+        assert_eq!(skipped(list, 200).as_deref(), Some(text));
+        assert_eq!(skipped(vec![], 1).as_deref(), Some("servers 1 skipped"));
+        assert_eq!(skipped(vec![], 0), None);
+    }
+    #[test]
+    fn the_hint_gets_shorter() -> anyhow::Result<()> {
+        let mut s = screen();
+        for (width, text) in [
+            (
+                80,
+                " Keys: Tab complete, Up/Down player, PgUp/PgDn log. Type help for commands.",
+            ),
+            (74, " Keys: Tab complete, Up/Down, PgUp/PgDn, type help"),
+            (49, " Keys: Tab, type help"),
+            (20, " Type help"),
+            (9, ""),
+        ] {
+            let rows = rows(&mut s, width, 24)?;
+            assert_eq!(rows[22].trim_end(), text);
+            assert!(rows[23].starts_with("> "));
+        }
+        s.busy = true;
+        assert_eq!(rows(&mut s, 80, 24)?[22].trim_end(), " Working...");
+        Ok(())
+    }
+    #[test]
+    fn the_selected_row_has_one_color() -> anyhow::Result<()> {
+        let mut s = screen();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+        for (selected, doubtful) in [(0, false), (1, true)] {
+            s.selected = selected;
+            terminal.draw(|f| draw(f, &mut s))?;
+            let buffer = terminal.backend().buffer();
+            let row = |y: usize| (47..79).map(move |x| buffer[(x, 3 + y as u16)].style());
+            let first = row(selected).next().unwrap_or_default();
+            assert!(first.add_modifier.contains(Modifier::REVERSED));
+            assert!(row(selected).all(|style| style == first));
+            assert!(!row(1 - selected).all(|style| style == first));
+            let all: String = buffer.content().iter().map(|c| c.symbol()).collect();
+            assert_eq!(all.contains(" Address not verified "), doubtful);
+        }
         Ok(())
     }
     #[test]
@@ -438,8 +587,8 @@ mod tests {
         s.list_servers();
         let all = rows(&mut s, 120, 24)?.join("\n");
         for text in [
-            "✓        a.example.com 10.10.0.2:1 3ms",
-            "✓        c.example.com 10.10.0.2:2 24ms",
+            "ok       a.example.com, b.example.com 10.10.0.2:1 3ms",
+            "ok       c.example.com 10.10.0.2:2 24ms",
             "-        voice 10.10.0.2:1 UDP, not checked",
         ] {
             assert!(all.contains(text), "{text}\n{all}");

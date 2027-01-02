@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use mc_proxy::{
     admin::{self, Request},
     blocklist::nftables::NftablesBlocklist,
-    config, tui, App,
+    config, human, tui, App,
 };
 use std::{path::PathBuf, sync::Arc};
 use tokio::signal::unix::{signal, SignalKind};
@@ -20,6 +20,9 @@ struct Args {
     config: PathBuf,
     #[arg(long, global = true)]
     admin_socket: Option<PathBuf>,
+    /// Let admin commands print text to read, not JSON. For people only, as it may change
+    #[arg(long, global = true)]
+    human: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -61,6 +64,11 @@ fn socket(args: &Args) -> PathBuf {
 }
 async fn admin(args: &Args, cmd: Request) -> Result<()> {
     let path = socket(args);
+    if args.human {
+        let zone = std::env::var("TZ").ok();
+        println!("{}", human::run(&path, cmd, zone.as_deref()).await?);
+        return Ok(());
+    }
     let reply = admin::client(&path, cmd).await?;
     println!("{reply}");
     ensure!(reply["ok"] == true, "admin command failed");

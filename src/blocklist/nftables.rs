@@ -218,18 +218,20 @@ fn at_capacity(e: &anyhow::Error) -> bool {
 }
 // Commit the longest prefix that fits. nft rolls back a whole transaction at
 // capacity, so search by halving. At most eight attempts cover a full batch.
+// Returns when the transaction of each entry began.
 async fn install_prefix<F>(
     total: usize,
     mut install: impl FnMut(Range<usize>) -> F,
-) -> Result<usize>
+) -> Result<Vec<Instant>>
 where
     F: Future<Output = Result<()>>,
 {
-    let (mut done, mut size) = (0, total);
-    while done < total && size > 0 {
+    let (mut begun, mut size) = (Vec::with_capacity(total), total);
+    while begun.len() < total && size > 0 {
+        let (done, now) = (begun.len(), Instant::now());
         let end = total.min(done + size);
         match install(done..end).await {
-            Ok(()) => done = end,
+            Ok(()) => begun.resize(end, now),
             Err(e) if e.is::<Full>() => {}
             // Entries before this one are in the kernel and must be reported.
             Err(e) if done > 0 => {
@@ -241,7 +243,7 @@ where
         // A failure at `size` leaves fewer than `size` free slots.
         size = size.div_ceil(2).min(size - 1);
     }
-    Ok(done)
+    Ok(begun)
 }
 
 #[async_trait]
@@ -304,7 +306,7 @@ impl Blocklist for NftablesBlocklist {
     async fn ban_ipv4(&self, ip: Ipv4Addr, ttl: Duration, _: &str) -> Result<()> {
         install(&[(ip, ttl)]).await
     }
-    async fn ban_batch(&self, entries: &[(Ipv4Addr, Duration)]) -> Result<usize> {
+    async fn ban_batch(&self, entries: &[(Ipv4Addr, Duration)]) -> Result<Vec<Instant>> {
         install_prefix(entries.len(), |r| install(&entries[r])).await
     }
     async fn unban_ipv4(&self, ip: Ipv4Addr) -> Result<()> {
@@ -386,7 +388,7 @@ mod tests {
                     }
                 })
                 .await?;
-                assert_eq!((done, used), (total.min(free), total.min(free)));
+                assert_eq!((done.len(), used), (total.min(free), total.min(free)));
                 assert!(calls <= 9, "{calls} calls for {total} entries, {free} free");
             }
         }
@@ -404,7 +406,23 @@ mod tests {
             }
         };
         assert!(install_prefix(4, fail(0)).await.is_err());
-        assert_eq!(install_prefix(4, fail(2)).await?, 2);
+        assert_eq!(install_prefix(4, fail(2)).await?.len(), 2);
+        Ok(())
+    }
+    #[tokio::test(start_paused = true)]
+    async fn each_entry_has_the_start_of_its_own_transaction() -> Result<()> {
+        let start = Instant::now();
+        let slow = |r: Range<usize>| async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            if r.len() > 2 {
+                return Err(Full.into());
+            }
+            Ok(())
+        };
+        let begun = install_prefix(4, slow).await?;
+        let begun: Vec<_> = begun.iter().map(|t| (*t - start).as_secs()).collect();
+        // All four do not fit. Two do, and then one.
+        assert_eq!(begun, [4, 4, 8]);
         Ok(())
     }
 }

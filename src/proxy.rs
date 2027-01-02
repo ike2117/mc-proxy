@@ -2,7 +2,9 @@ use crate::ratelimit::Capacity;
 use crate::{
     config::{Backend, Limits},
     mc_protocol::{status_end, Frame, STATUS_HEAD},
-    ppv2, signaling, App, RuntimeState,
+    ppv2, signaling,
+    tracker::Kind,
+    App, RuntimeState,
 };
 use anyhow::Result;
 use std::{
@@ -311,7 +313,7 @@ async fn handle(app: Arc<App>, mut client: TcpStream, peer: SocketAddrV4) -> Res
     // Listed as a player until the connection ends.
     let name = packets.name.as_deref();
     let player = name.map(|name| {
-        let (kind, host) = ("java", &packets.host);
+        let (kind, host) = (Kind::Java, &packets.host);
         app.tracker.join(ip, peer.port(), kind, Some(name), host)
     });
     drop(s);

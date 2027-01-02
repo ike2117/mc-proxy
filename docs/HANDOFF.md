@@ -414,6 +414,7 @@ src/
 ├── main.rs            # CLI entrypoint (daemon vs admin client), signals (SIGINT/SIGTERM/SIGHUP)
 ├── config.rs          # TOML parsing, validation, and ArcSwap atomic hot-reload
 ├── admin.rs           # Local Unix-socket NDJSON server & CLI client (status/ban/unban/reload)
+├── human.rs           # Text to read from admin commands with `--human`, in the client only
 ├── tracker.rs         # Bounded events, ban reasons and players for the live screen
 ├── wireguard.rs       # Counts connected peers of the tunnel for the live screen
 ├── tui/               # `mc-proxy attach`, a separate process that uses the admin socket

@@ -136,15 +136,16 @@ async fn commit(app: &App, requests: &[Request]) -> Result<Vec<Ipv4Addr>> {
         return Ok(vec![]);
     }
     let entries: Vec<_> = unique.into_iter().collect();
-    let committed = state.firewall.ban_batch(&entries).await?;
+    let begun = state.firewall.ban_batch(&entries).await?;
+    let committed = begun.len();
     ensure!(committed <= entries.len());
     if committed > 0 {
         tracing::info!(count = committed, "automatic bans committed");
     }
-    for &(ip, ttl) in &entries[..committed] {
+    for (&(ip, ttl), begun) in entries.iter().zip(begun) {
         let request = requests.iter().find(|r| r.ip == ip && r.ttl == ttl);
         let reason = request.map_or("", |r| r.reason);
-        app.tracker.banned(ip, ttl, reason);
+        app.tracker.banned(ip, begun + ttl, reason);
         let text = format!("{reason} for {}", span(ttl.as_secs()));
         app.tracker.caused("ban", ip, &text);
     }

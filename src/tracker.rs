@@ -1,15 +1,15 @@
 //! What `mc-proxy attach` shows: recent events, the reasons behind bans and who is connected.
 //! Everything is bounded and held in memory. Nothing here is touched for data that is relayed.
+use anyhow::{ensure, Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{hash_map::RandomState, BTreeSet, HashMap, VecDeque},
+    hash::{BuildHasher, Hasher},
     net::Ipv4Addr,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, OnceLock,
-    },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    ops::Bound,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::oneshot, time::Instant};
 
@@ -18,11 +18,8 @@ const MAX_EVENTS: usize = 512;
 const MAX_CAUSED: usize = 10;
 /// As many as the set in the kernel holds.
 const MAX_BANS: usize = 65536;
-const MAX_KICKED: usize = 1024;
 /// How many a reply lists. Keeps it within the reply limit of the admin socket.
 pub(crate) const PAGE: usize = 100;
-/// Longer than a Bedrock client takes to give up on a connection that has gone silent.
-const KICK_HOLD: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Event {
@@ -39,13 +36,37 @@ pub(crate) struct Ban {
     pub remaining_secs: u64,
     pub reason: String,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Kind {
+    Java,
+    Bedrock,
+    /// Voice chat, which belongs to a Java player.
+    Voice,
+    Udp,
+}
+impl Kind {
+    pub const ALL: [Self; 4] = [Self::Java, Self::Bedrock, Self::Voice, Self::Udp];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Java => "java",
+            Self::Bedrock => "bedrock",
+            Self::Voice => "voice",
+            Self::Udp => "udp",
+        }
+    }
+    /// Whether the address has been proven. Only the TCP handshake does that. The source of a
+    /// UDP datagram can be forged, and an answer from the backend does not show that it arrived.
+    pub fn proven(self) -> bool {
+        self == Self::Java
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Player {
     pub id: u64,
     pub ip: Ipv4Addr,
     pub port: u16,
-    /// "java", "bedrock" or "udp".
-    pub kind: String,
+    pub kind: Kind,
     /// Only Java logins have one, as the client claimed it.
     pub name: Option<String>,
     /// The hostname a Java player used, or the name of the UDP route.
@@ -56,21 +77,27 @@ impl Player {
     fn label(&self) -> String {
         match &self.name {
             Some(name) => name.clone(),
-            None => format!("{} player on {}", self.kind, self.route),
+            None => format!("unverified {} player on {}", self.kind.name(), self.route),
         }
     }
+}
+/// Why a connection is to end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Cut {
+    Kick,
+    Ban,
 }
 struct Connected {
     player: Player,
     since: Instant,
     listed: bool,
     // None once it has been told to disconnect.
-    kick: Option<oneshot::Sender<()>>,
+    cut: Option<oneshot::Sender<Cut>>,
 }
 impl Connected {
-    fn kick(&mut self) {
+    fn end(&mut self, why: Cut) {
         // It may be ending by itself.
-        let _ended = self.kick.take().map(|kick| kick.send(()));
+        let _ended = self.cut.take().map(|cut| cut.send(why));
     }
 }
 #[derive(Default)]
@@ -109,22 +136,75 @@ impl Events {
         self.caused <= MAX_CAUSED
     }
 }
+/// Bans and when they end.
+#[derive(Default)]
+struct Bans {
+    map: HashMap<Ipv4Addr, (Instant, String)>,
+    // The same ones in order.
+    ends: BTreeSet<(Instant, Ipv4Addr)>,
+}
+impl Bans {
+    fn remove(&mut self, ip: Ipv4Addr) {
+        if let Some((until, _)) = self.map.remove(&ip) {
+            self.ends.remove(&(until, ip));
+        }
+        debug_assert_eq!(self.map.len(), self.ends.len());
+    }
+    fn expire(&mut self, now: Instant) {
+        while let Some((_, ip)) = self.ends.first().copied().filter(|(t, _)| *t <= now) {
+            self.remove(ip);
+        }
+    }
+    /// Returns the address that had to make room, if any.
+    fn insert(&mut self, ip: Ipv4Addr, until: Instant, reason: String) -> Option<Ipv4Addr> {
+        self.remove(ip);
+        let full = self.map.len() >= MAX_BANS;
+        let evicted = self.ends.first().filter(|_| full).map(|(_, ip)| *ip);
+        evicted.into_iter().for_each(|ip| self.remove(ip));
+        self.map.insert(ip, (until, reason));
+        self.ends.insert((until, ip));
+        evicted
+    }
+}
+/// Everybody who is connected. Each operation takes at most logarithmic time, except for
+/// `disconnect`, because joining, leaving and moving wait for the same lock.
 #[derive(Default)]
 struct Players {
     last: u64,
     map: HashMap<u64, Connected>,
+    // The IDs of those that are listed, in the order in which they connected.
+    listed: BTreeSet<u64>,
+    // How many of each kind are listed.
+    counts: [usize; Kind::ALL.len()],
+}
+impl Players {
+    fn listed(&mut self, run: bool, id: u64) -> Result<&mut Connected> {
+        ensure!(run, "the proxy has restarted since, look again");
+        let connected = self.map.get_mut(&id).filter(|c| c.listed);
+        connected.context("no such player, they may have left")
+    }
+    fn leave(&mut self, id: u64) -> Option<Connected> {
+        let left = self.map.remove(&id)?;
+        if left.listed {
+            self.listed.remove(&id);
+            self.counts[left.player.kind as usize] -= 1;
+        }
+        Some(left)
+    }
+}
+/// Differs after each start, because the IDs of players begin again at 1.
+struct Run(u32);
+impl Default for Run {
+    fn default() -> Self {
+        Self(RandomState::new().build_hasher().finish() as u32)
+    }
 }
 #[derive(Default)]
 struct Inner {
+    run: Run,
     events: Mutex<Events>,
-    bans: Mutex<HashMap<Ipv4Addr, (Instant, String)>>,
+    bans: Mutex<Bans>,
     players: Mutex<Players>,
-    // UDP paths that may not open a session for a while.
-    kicked: Mutex<HashMap<(Ipv4Addr, u16), Instant>>,
-    // Until when that may hold any, in milliseconds since `start`. Datagrams without a session
-    // may be a flood, so they look here first.
-    start: OnceLock<Instant>,
-    held_until: AtomicU64,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Tracker(Arc<Inner>);
@@ -177,42 +257,43 @@ impl Tracker {
         let newer = events.list.iter().filter(|e| e.seq > after);
         newer.take(PAGE).cloned().collect()
     }
-    pub fn banned(&self, ip: Ipv4Addr, ttl: Duration, reason: &str) {
-        let now = Instant::now();
+    /// Which start of the proxy the IDs of players and events belong to.
+    pub fn run(&self) -> u32 {
+        self.0.run.0
+    }
+    pub fn banned(&self, ip: Ipv4Addr, until: Instant, reason: &str) {
         let mut bans = self.0.bans.lock();
-        if bans.len() >= MAX_BANS && !bans.contains_key(&ip) {
-            bans.retain(|_, (until, _)| *until > now);
-        }
-        if bans.len() < MAX_BANS || bans.contains_key(&ip) {
-            bans.insert(ip, (now + ttl, clean(reason, 64)));
+        bans.expire(Instant::now());
+        let evicted = bans.insert(ip, until, clean(reason, 64));
+        drop(bans);
+        // The kernel had a free place, so it has dropped one of these, such as by hand.
+        if let Some(ip) = evicted {
+            tracing::warn!(%ip, "list of bans is full, the next one to end is no longer listed");
         }
     }
     pub fn unbanned(&self, ip: Ipv4Addr) {
-        self.0.bans.lock().remove(&ip);
+        self.0.bans.lock().remove(ip);
     }
     pub fn clear_bans(&self) {
-        self.0.bans.lock().clear();
+        *self.0.bans.lock() = Bans::default();
     }
     pub fn ban_count(&self) -> usize {
-        let now = Instant::now();
         let mut bans = self.0.bans.lock();
-        bans.retain(|_, (until, _)| *until > now);
-        bans.len()
+        bans.expire(Instant::now());
+        bans.map.len()
     }
     /// A page of bans, the one that lasts longest first, and how many there are.
     pub fn bans(&self, offset: usize) -> (usize, Vec<Ban>) {
-        let total = self.ban_count();
         let now = Instant::now();
-        let bans = self.0.bans.lock();
-        let mut all: Vec<_> = bans.iter().collect();
-        all.sort_unstable_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(b.0)));
-        let page = all.into_iter().skip(offset).take(PAGE);
-        let page = page.map(|(ip, (until, reason))| Ban {
+        let mut bans = self.0.bans.lock();
+        bans.expire(now);
+        let page = bans.ends.iter().rev().skip(offset).take(PAGE);
+        let page = page.map(|(until, ip)| Ban {
             ip: *ip,
             remaining_secs: until.saturating_duration_since(now).as_secs(),
-            reason: reason.clone(),
+            reason: bans.map.get(ip).map_or("", |(_, reason)| reason).into(),
         });
-        (total, page.collect())
+        (bans.map.len(), page.collect())
     }
     /// Adds a connection until the returned entry is dropped. The receiver resolves when it is to
     /// be disconnected, and takes no lock while it waits. Connections that are not listed can
@@ -221,11 +302,11 @@ impl Tracker {
         &self,
         ip: Ipv4Addr,
         port: u16,
-        kind: &str,
+        kind: Kind,
         name: Option<&str>,
         route: &str,
-    ) -> (Entry, oneshot::Receiver<()>) {
-        let (kick, kicked) = oneshot::channel();
+    ) -> (Entry, oneshot::Receiver<Cut>) {
+        let (cut, ended) = oneshot::channel();
         let mut players = self.0.players.lock();
         players.last += 1;
         let id = players.last;
@@ -233,7 +314,7 @@ impl Tracker {
             id,
             ip,
             port,
-            kind: kind.into(),
+            kind,
             name: name.map(|name| clean(name, 16)),
             route: clean(route, 64),
             secs: 0,
@@ -242,69 +323,50 @@ impl Tracker {
             player,
             since: Instant::now(),
             listed: false,
-            kick: Some(kick),
+            cut: Some(cut),
         };
         players.map.insert(id, connected);
         let tracker = self.clone();
-        (Entry { tracker, id }, kicked)
+        (Entry { tracker, id }, ended)
     }
-    /// A page of players, the longest connected first, and how many there are.
-    pub fn players(&self, offset: usize) -> (usize, Vec<Player>) {
+    /// A page of players whose ID is after the given one, the longest connected first, and how
+    /// many there are in all.
+    pub fn players(&self, after: u64) -> (usize, Vec<Player>) {
+        let now = Instant::now();
         let players = self.0.players.lock();
-        let mut all: Vec<_> = players.map.values().filter(|c| c.listed).collect();
-        all.sort_unstable_by_key(|c| c.player.id);
-        let page = all.iter().skip(offset).take(PAGE).map(|c| Player {
-            secs: c.since.elapsed().as_secs(),
+        let ids = (Bound::Excluded(after), Bound::Unbounded);
+        let next = players.listed.range(ids).take(PAGE);
+        let page = next.filter_map(|id| players.map.get(id)).map(|c| Player {
+            secs: now.saturating_duration_since(c.since).as_secs(),
             ..c.player.clone()
         });
-        (all.len(), page.collect())
+        (players.listed.len(), page.collect())
     }
-    pub fn count(&self, kind: &str) -> usize {
-        let players = self.0.players.lock();
-        let listed = players.map.values().filter(|c| c.listed);
-        listed.filter(|c| c.player.kind == kind).count()
+    pub fn count(&self, kind: Kind) -> usize {
+        self.0.players.lock().counts[kind as usize]
     }
-    /// Disconnects a listed player. A UDP client may not come back from the same port for a while,
-    /// because it would not even notice.
-    pub fn kick(&self, id: u64) -> Option<Player> {
+    /// Disconnects a listed player.
+    pub fn kick(&self, run: u32, id: u64) -> Result<Player> {
         let mut players = self.0.players.lock();
-        let connected = players.map.get_mut(&id).filter(|c| c.listed)?;
-        let player = connected.player.clone();
-        if player.kind != "java" {
-            self.hold(player.ip, player.port);
-        }
-        connected.kick();
-        Some(player)
+        let connected = players.listed(run == self.run(), id)?;
+        connected.end(Cut::Kick);
+        Ok(connected.player.clone())
     }
-    fn hold(&self, ip: Ipv4Addr, port: u16) {
-        let until = Instant::now() + KICK_HOLD;
-        let mut kicked = self.0.kicked.lock();
-        kicked.retain(|_, until| *until > Instant::now());
-        if kicked.len() < MAX_KICKED {
-            kicked.insert((ip, port), until);
-        }
-        let start = *self.0.start.get_or_init(Instant::now);
-        let end = until.duration_since(start).as_millis() as u64;
-        self.0.held_until.fetch_max(end, Ordering::Release);
+    /// The address by which a listed player can be banned.
+    pub fn proven(&self, run: u32, id: u64) -> Result<Ipv4Addr> {
+        let mut players = self.0.players.lock();
+        let player = &players.listed(run == self.run(), id)?.player;
+        ensure!(
+            player.kind.proven(),
+            "the address of a UDP player can be forged, ban the IP instead if you trust it"
+        );
+        Ok(player.ip)
     }
-    /// Whether a UDP client was kicked a short while ago.
-    pub fn held(&self, ip: Ipv4Addr, port: u16) -> bool {
-        let Some(start) = self.0.start.get() else {
-            return false;
-        };
-        let held_until = self.0.held_until.load(Ordering::Acquire);
-        if start.elapsed().as_millis() as u64 >= held_until {
-            return false;
-        }
-        let kicked = self.0.kicked.lock();
-        let until = kicked.get(&(ip, port));
-        until.is_some_and(|until| *until > Instant::now())
-    }
-    /// Disconnects everything from an address.
+    /// Disconnects everything from an address that has been banned.
     pub fn disconnect(&self, ip: Ipv4Addr) {
         let mut players = self.0.players.lock();
         let from = players.map.values_mut().filter(|c| c.player.ip == ip);
-        from.for_each(Connected::kick);
+        from.for_each(|c| c.end(Cut::Ban));
     }
 }
 
@@ -321,7 +383,9 @@ impl Entry {
             return;
         };
         c.listed = true;
-        let (ip, label) = (c.player.ip, c.player.label());
+        let (ip, label, kind) = (c.player.ip, c.player.label(), c.player.kind);
+        players.counts[kind as usize] += 1;
+        players.listed.insert(self.id);
         drop(players);
         self.tracker.caused("login", ip, &label);
     }
@@ -336,7 +400,7 @@ impl Entry {
 }
 impl Drop for Entry {
     fn drop(&mut self) {
-        let left = self.tracker.0.players.lock().map.remove(&self.id);
+        let left = self.tracker.0.players.lock().leave(self.id);
         if let Some(c) = left.filter(|c| c.listed) {
             let text = format!(
                 "{} after {}",
@@ -351,6 +415,7 @@ impl Drop for Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     const IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 
     #[test]
@@ -383,47 +448,92 @@ mod tests {
         ];
         assert_eq!(spans, expected);
     }
+    fn after(secs: u64) -> Instant {
+        Instant::now() + Duration::from_secs(secs)
+    }
     #[tokio::test(start_paused = true)]
     async fn bans_expire_and_are_listed_longest_first() {
         let t = Tracker::default();
         let other = Ipv4Addr::new(192, 0, 2, 2);
-        t.banned(IP, Duration::from_secs(10), "hostname");
-        t.banned(other, Duration::from_secs(100), "manual");
+        t.banned(IP, after(500), "hostname");
+        t.banned(IP, after(10), "hostname");
+        t.banned(other, after(100), "manual");
         let (total, page) = t.bans(0);
         assert_eq!((total, page[0].ip, page[1].ip), (2, other, IP));
         assert_eq!(t.bans(1).1.len(), 1);
-        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::advance(Duration::from_secs(10)).await;
         assert_eq!(t.ban_count(), 1);
         t.unbanned(other);
         assert_eq!(t.ban_count(), 0);
     }
     #[tokio::test(start_paused = true)]
-    async fn entries_leave_the_list_and_kicked_udp_paths_wait() {
+    async fn a_full_ban_list_keeps_the_newest() {
         let t = Tracker::default();
-        let (java, mut java_kicked) = t.join(IP, 1, "java", Some("Steve"), "mc.example.com");
-        let (bedrock, mut bedrock_kicked) = t.join(IP, 2, "bedrock", None, "bedrock");
-        let (voice, mut voice_kicked) = t.join(IP, 3, "voice", None, "voice");
+        let ip = |n: usize| Ipv4Addr::from(n as u32);
+        for n in 0..MAX_BANS {
+            t.banned(ip(n), after(1000 - n as u64 % 500), "x");
+        }
+        t.banned(IP, after(5), "last");
+        let (total, page) = t.bans(MAX_BANS - 1);
+        assert_eq!((total, page[0].ip), (MAX_BANS, IP));
+        assert!(!t.0.bans.lock().map.contains_key(&ip(499)));
+        // Banning one again takes no second place.
+        t.banned(ip(0), after(2000), "again");
+        assert_eq!((t.ban_count(), t.bans(0).1[0].ip), (MAX_BANS, ip(0)));
+    }
+    #[tokio::test]
+    async fn players_are_listed_counted_and_kicked() -> Result<()> {
+        let t = Tracker::default();
+        let run = t.run();
+        let (java, mut java_kicked) = t.join(IP, 1, Kind::Java, Some("Steve"), "mc.example.com");
+        let (bedrock, mut bedrock_kicked) = t.join(IP, 2, Kind::Bedrock, None, "bedrock");
+        let (voice, mut voice_kicked) = t.join(IP, 3, Kind::Voice, None, "voice");
         assert_eq!(t.players(0).0, 0);
-        assert!(t.kick(1).is_none());
+        assert!(t.kick(run, 1).is_err());
         java.show();
         bedrock.show();
         bedrock.show();
         let (total, list) = t.players(0);
         assert_eq!((total, list[0].name.as_deref()), (2, Some("Steve")));
-        assert_eq!((t.count("java"), t.count("voice")), (1, 0));
-        assert!(!t.held(IP, 2));
-        assert!(t.kick(1).is_some() && java_kicked.try_recv().is_ok());
-        assert!(bedrock_kicked.try_recv().is_err() && !t.held(IP, 1));
-        assert!(t.kick(2).is_some() && bedrock_kicked.try_recv().is_ok());
-        assert!(t.held(IP, 2) && !t.held(IP, 3));
-        tokio::time::advance(KICK_HOLD).await;
-        assert!(!t.held(IP, 2));
+        assert_eq!((t.count(Kind::Java), t.count(Kind::Voice)), (1, 0));
+        // An ID from before a restart is another player's now.
+        assert!(t.kick(run.wrapping_add(1), 1).is_err());
+        assert!(t.proven(run.wrapping_add(1), 1).is_err());
+        // Nobody is banned by an address that may be forged.
+        assert_eq!(t.proven(run, 1)?, IP);
+        assert!(t.proven(run, 2).is_err());
+        assert!(java_kicked.try_recv().is_err());
+        assert!(t.kick(run, 1).is_ok() && java_kicked.try_recv() == Ok(Cut::Kick));
+        assert!(bedrock_kicked.try_recv().is_err());
         t.disconnect(IP);
-        assert!(voice_kicked.try_recv().is_ok());
+        for ended in [&mut bedrock_kicked, &mut voice_kicked] {
+            assert_eq!(ended.try_recv(), Ok(Cut::Ban));
+        }
         drop((java, bedrock, voice));
-        assert_eq!(t.players(0).0, 0);
-        assert!(t.0.players.lock().map.is_empty());
+        let players = t.0.players.lock();
+        assert!(players.map.is_empty() && players.listed.is_empty());
+        assert_eq!(players.counts, [0; 4]);
+        drop(players);
         let kinds: Vec<_> = t.events(0).into_iter().map(|e| e.kind).collect();
         assert_eq!(kinds, ["login", "login", "logout", "logout"]);
+        assert_ne!(Tracker::default().run(), run);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn pages_follow_ids_while_players_come_and_go() {
+        let t = Tracker::default();
+        let mut entries: Vec<_> = (0..250)
+            .map(|_| t.join(IP, 1, Kind::Java, Some("x"), "y").0)
+            .collect();
+        // Every other one is listed.
+        entries.iter().step_by(2).for_each(Entry::show);
+        let (total, first) = t.players(0);
+        let last = first.last().map_or(0, |p| p.id);
+        assert_eq!((total, first.len(), last), (125, PAGE, 199));
+        // Those who leave before the next page do not make it skip anybody.
+        entries.drain(..100);
+        let (total, second) = t.players(last);
+        assert_eq!((total, second.len(), second[0].id), (75, 25, 201));
+        assert!(t.players(u64::MAX).1.is_empty());
     }
 }

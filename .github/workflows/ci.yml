@@ -44,6 +44,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: tests/shortcuts.sh
       - run: docker build -t mc-proxy:test .
       # These run without network access. Left out: ban-capacity.sh and feed-scale.sh depend on the
       # speed of the machine, and https-feed.sh needs a server on the Internet.

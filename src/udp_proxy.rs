@@ -17,7 +17,7 @@ use crate::{
     ppv2,
     roam::{Id, Path},
     stun,
-    tracker::Entry,
+    tracker::{Cut, Entry, Kind},
     App, RuntimeState,
 };
 use anyhow::{ensure, Result};
@@ -47,6 +47,10 @@ const TRIAL: Duration = Duration::from_secs(1);
 const RESUMED_SESSIONS: usize = 2;
 // How long a check shows that its sender may still be where it came from.
 const RECENT: Duration = Duration::from_secs(5);
+/// How long a kicked client may not open a session from the same port. Longer than a Bedrock
+/// client takes to give up on a connection that has gone silent, as it would not even notice.
+const KICK_HOLD: Duration = Duration::from_secs(60);
+const MAX_HELD: usize = 1024;
 
 const MAGIC: [u8; 16] = [
     0, 255, 255, 0, 254, 254, 254, 254, 253, 253, 253, 253, 18, 52, 86, 120,
@@ -276,6 +280,13 @@ struct Heir {
     // Where its client is.
     path: Path,
 }
+/// Why a session has ended.
+enum End {
+    Over,
+    Kicked,
+    // Another join takes over.
+    Heir(Heir),
+}
 /// What a session holds while it exists.
 struct Admission {
     permit: Permit,
@@ -321,39 +332,62 @@ impl Admission {
         true
     }
 }
+/// What a backend sends to somebody who plays, and not to a mere ping or check.
+#[derive(Clone, Copy)]
+enum Play {
+    // RakNet sets the highest bit once the connection is open. Anybody gets an answer to a ping.
+    Raknet,
+    // DTLS. Before it, and next to it, ICE only checks which paths work.
+    Ice,
+    // Unknown, so any datagram counts.
+    Any,
+}
+impl Play {
+    fn shows(self, data: &[u8]) -> bool {
+        match self {
+            Self::Raknet => data.first().is_some_and(|b| b & 0x80 != 0),
+            Self::Ice => !data.is_empty() && !stun::is_stun(data),
+            Self::Any => true,
+        }
+    }
+}
 /// The entry of a session in the list of players.
 struct Player {
     entry: Entry,
-    // Whether the backend has sent something. Before that, the client may not even exist.
-    answered: AtomicBool,
-    // Resolves when the player is kicked. Held by reply() while it runs.
-    kicked: tokio::sync::Mutex<oneshot::Receiver<()>>,
+    play: Play,
+    // Whether it has been listed. The address may be forged even then.
+    listed: AtomicBool,
+    // Resolves when the player is kicked or banned. Held by reply() while it runs.
+    kicked: tokio::sync::Mutex<oneshot::Receiver<Cut>>,
 }
 impl Player {
     fn new(app: &App, r: &Udp, path: Path) -> Self {
-        let kind = if r.validate_stun || r.validate_raknet_magic {
-            "bedrock"
+        let (kind, play) = if r.validate_stun {
+            (Kind::Bedrock, Play::Ice)
+        } else if r.validate_raknet_magic {
+            (Kind::Bedrock, Play::Raknet)
         } else if r.require_active_tcp {
-            "voice"
+            (Kind::Voice, Play::Any)
         } else {
-            "udp"
+            (Kind::Udp, Play::Any)
         };
         let (ip, port) = (*path.peer.ip(), path.peer.port());
         let (entry, kicked) = app.tracker.join(ip, port, kind, None, &r.name);
         Self {
             entry,
+            play,
             // Voice chat belongs to a Java player who is listed already.
-            answered: AtomicBool::new(kind == "voice"),
+            listed: AtomicBool::new(kind == Kind::Voice),
             kicked: tokio::sync::Mutex::new(kicked),
         }
     }
     fn moved(&self, path: Path) {
         self.entry.moved(*path.peer.ip(), path.peer.port());
     }
-    /// Called for each datagram from the backend. Only the first one takes a lock.
-    fn answered(&self) {
-        if !self.answered.load(Ordering::Relaxed) {
-            self.answered.store(true, Ordering::Relaxed);
+    /// Called for each datagram from the backend. Only the one that lists it takes a lock.
+    fn answered(&self, data: &[u8]) {
+        if !self.listed.load(Ordering::Relaxed) && self.play.shows(data) {
+            self.listed.store(true, Ordering::Relaxed);
             self.entry.show();
         }
     }
@@ -446,24 +480,28 @@ impl Session {
         (ticket.is_some() || !stays).then_some(Heir { ticket, path })
     }
     /// Runs until the session ends, or until another join takes over.
-    async fn reply(&self, app: &Arc<App>, front: &UdpSocket) -> Result<Option<Heir>> {
+    async fn reply(&self, app: &Arc<App>, front: &UdpSocket) -> Result<End> {
         let mut buf = [0; 2049];
         let mut updates = app.reloaded.subscribe();
         let mut kicked = self.player.kicked.lock().await;
         loop {
             let state = app.state.load_full();
             if state.config.udp_routes.get(self.id.0) != Some(&self.route) {
-                return Ok(None);
+                return Ok(End::Over);
             }
             let ttl = Duration::from_secs(state.config.limits.udp_session_timeout_secs as u64);
             drop(state);
             tokio::select! {
-                _ = app.stop.cancelled() => return Ok(None),
-                _ = &mut *kicked => return Ok(None),
+                _ = app.stop.cancelled() => return Ok(End::Over),
+                why = &mut *kicked => return Ok(match why {
+                    Ok(Cut::Kick) => End::Kicked,
+                    // The firewall keeps them away for as long as the ban lasts, and no longer.
+                    Ok(Cut::Ban) | Err(_) => End::Over,
+                }),
                 changed = updates.changed() => changed?,
                 _ = sleep_until(self.deadline(ttl)) => {
                     if self.deadline(ttl) <= Instant::now() {
-                        return Ok(None);
+                        return Ok(End::Over);
                     }
                 }
                 result = self.socket.recv(&mut buf) => {
@@ -473,7 +511,7 @@ impl Session {
                     }
                     if let Some(heir) = self.heir(app, &buf[..n]) {
                         ensure!(respond(front, &buf[..n], heir.path).await? == n);
-                        return Ok(Some(heir));
+                        return Ok(End::Heir(heir));
                     }
                     let path = *self.path.lock();
                     if !allowed(app, &self.route, *path.peer.ip()) {
@@ -482,7 +520,7 @@ impl Session {
                     if !self.admission.lock().received(&buf[..n]) {
                         continue;
                     }
-                    self.player.answered();
+                    self.player.answered(&buf[..n]);
                     *self.last.lock() = Instant::now();
                     let to = self.ticket.as_ref().and_then(|t| {
                         t.roam().received(self.id, &buf[..n], |ip| allowed(app, &self.route, ip))
@@ -562,7 +600,9 @@ struct Listener {
     sessions: HashMap<Path, Arc<Session>>,
     // The same ones by what the backend knows them by, see declared().
     homes: HashMap<Path, Arc<Session>>,
-    jobs: JoinSet<(Arc<Session>, Option<Heir>)>,
+    jobs: JoinSet<(Arc<Session>, End)>,
+    // Clients that were kicked, and until when they may not open a session here.
+    held: HashMap<SocketAddrV4, Instant>,
 }
 impl Listener {
     fn new(app: Arc<App>, front: UdpSocket, index: usize) -> Self {
@@ -577,6 +617,7 @@ impl Listener {
             sessions: HashMap::new(),
             homes: HashMap::new(),
             jobs: JoinSet::new(),
+            held: HashMap::new(),
         };
         l.update();
         l
@@ -603,7 +644,7 @@ impl Listener {
         &self,
         s: &RuntimeState,
         r: &Udp,
-        ip: Ipv4Addr,
+        peer: SocketAddrV4,
         data: &[u8],
     ) -> Result<(Admission, Option<Ticket>), &'static str> {
         if r.validate_raknet_magic && !valid_magic(data) {
@@ -614,9 +655,12 @@ impl Listener {
         } else {
             &[]
         };
+        if self.held.get(&peer).is_some_and(|t| *t > Instant::now()) {
+            return Err("udp_kicked");
+        }
         let l = &s.config.limits;
         let Some(route) = r.signaling else {
-            return Ok((self.charge(ip, l)?, None));
+            return Ok((self.charge(*peer.ip(), l)?, None));
         };
         // The source of a datagram can be forged, so the address that signaled pays.
         if let Some(ticket) = self.app.grants.find(route, name, l) {
@@ -673,6 +717,20 @@ impl Listener {
         tracing::debug!(from = %from.peer, to = %path.peer, "UDP session moved");
         Some(old)
     }
+    /// Keeps a kicked client away for a while.
+    fn hold(&mut self, peer: SocketAddrV4) {
+        let now = Instant::now();
+        if self.held.len() >= MAX_HELD {
+            self.held.retain(|_, until| *until > now);
+        }
+        if self.held.len() >= MAX_HELD {
+            let first = self.held.iter().min_by_key(|(_, until)| **until);
+            let first = first.map(|(peer, _)| *peer);
+            first.and_then(|peer| self.held.remove(&peer));
+        }
+        self.held.insert(peer, now + KICK_HOLD);
+        debug_assert!(self.held.len() <= MAX_HELD);
+    }
     fn close(&mut self, session: &Session) {
         let removed = self.sessions.remove(&session.path.lock());
         debug_assert!(removed.is_some_and(|s| s.id == session.id));
@@ -683,10 +741,18 @@ impl Listener {
     /// Ends a session, or takes it to the client of the join that the backend has accepted there,
     /// with its place, backend socket and home. A second socket would leave the home to
     /// whichever sent last.
-    fn end(&mut self, session: Arc<Session>, heir: Option<Heir>) {
+    fn end(&mut self, session: Arc<Session>, end: End) {
         self.close(&session);
+        let heir = match end {
+            End::Over => return,
+            End::Kicked => {
+                let peer = session.path.lock().peer;
+                return self.hold(peer);
+            }
+            End::Heir(heir) => heir,
+        };
         // Nothing else holds the session anymore.
-        let (Some(heir), Some(old)) = (heir, Arc::into_inner(session)) else {
+        let Some(old) = Arc::into_inner(session) else {
             return;
         };
         // The route may have changed, or the client may have a session again.
@@ -740,11 +806,11 @@ impl Listener {
         debug_assert!(previous.is_none());
         let (app, front) = (self.app.clone(), self.front.clone());
         self.jobs.spawn(async move {
-            let heir = session.reply(&app, &front).await.unwrap_or_else(|e| {
+            let end = session.reply(&app, &front).await.unwrap_or_else(|e| {
                 tracing::debug!(%e,"UDP session ended");
-                None
+                End::Over
             });
-            (session, heir)
+            (session, end)
         });
     }
     /// Sends a datagram through the open session of its path, if there is one.
@@ -800,10 +866,7 @@ impl Listener {
         if let Some(sent) = self.revisit(r, path, data).await {
             return sent;
         }
-        if self.app.tracker.held(ip, path.peer.port()) {
-            return Ok(());
-        }
-        let (admission, ticket) = match self.admit(&state, r, ip, data) {
+        let (admission, ticket) = match self.admit(&state, r, path.peer, data) {
             Ok(admission) => admission,
             Err(reason) => {
                 self.app.metrics.drop_one(reason);
@@ -845,8 +908,8 @@ pub async fn listen(app: Arc<App>, front: UdpSocket, index: usize) -> Result<()>
                 l.update();
             }
             Some(done) = l.jobs.join_next() => {
-                let (session, heir) = done?;
-                l.end(session, heir);
+                let (session, end) = done?;
+                l.end(session, end);
             }
             result = receive(&l.front, &mut buf) => {
                 let (n,peer,dst) = match result {
@@ -1014,7 +1077,8 @@ mod tests {
         let name = b"\0\x06\0\x09serv:clie\0\0\0";
         let request = [&message(0, 40, 7), &name[..], &[0, 8, 0, 20], &[0; 20]].concat();
         for (millis, confirmed) in [(999, true), (1000, false)] {
-            let admitted = l.admit(&state, route, Ipv4Addr::LOCALHOST, &request);
+            let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5);
+            let admitted = l.admit(&state, route, peer, &request);
             let (mut admission, _) = admitted.map_err(anyhow::Error::msg)?;
             assert!(admission.sent(&request));
             tokio::time::advance(Duration::from_millis(millis)).await;
@@ -1126,6 +1190,57 @@ mod tests {
         ];
         assert!(moves(first, first).await?);
         assert!(!moves(first, second).await?);
+        Ok(())
+    }
+    #[test]
+    fn only_play_lists_a_player() {
+        // Pong and connection replies, then a frame set and an ACK.
+        for (data, shown) in [
+            (0x1c, false),
+            (6, false),
+            (8, false),
+            (0x84, true),
+            (0xc0, true),
+        ] {
+            assert_eq!(Play::Raknet.shows(&[data, 0]), shown, "{data}");
+        }
+        // Checks and their answers, then DTLS.
+        for (data, shown) in [(0, false), (1, false), (22, true), (23, true)] {
+            assert_eq!(Play::Ice.shows(&[data, 1]), shown, "{data}");
+        }
+        assert!(!Play::Raknet.shows(&[]) && !Play::Ice.shows(&[]) && Play::Any.shows(&[]));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_kicked_client_is_held_by_its_listener_only() -> Result<()> {
+        let firewall = Arc::new(MemoryBlocklist::default());
+        let app = App::start("config/config.example.toml".into(), firewall).await?;
+        app.state.store(Arc::new(state(&app, 1).await?));
+        let listener = || -> Result<_> {
+            let front = bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
+            Ok(Listener::new(app.clone(), front, 0))
+        };
+        let (mut l, other) = (listener()?, listener()?);
+        let peer = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let name = b"\0\x06\0\x09serv:clie\0\0\0";
+        let request = [&message(0, 40, 7), &name[..], &[0, 8, 0, 20], &[0; 20]].concat();
+        let state = app.state.load_full();
+        let route = &state.config.udp_routes[0];
+        let refused =
+            |l: &Listener, port, data: &[u8]| l.admit(&state, route, peer(port), data).err();
+        l.hold(peer(5));
+        assert_eq!(refused(&l, 5, &request), Some("udp_kicked"));
+        // What is not even the right protocol does not get that far.
+        assert_eq!(refused(&l, 5, b"x"), Some("stun"));
+        assert_eq!(
+            (refused(&l, 6, &request), refused(&other, 5, &request)),
+            (None, None)
+        );
+        tokio::time::advance(KICK_HOLD).await;
+        assert_ne!(refused(&l, 5, &request), Some("udp_kicked"));
+        // The list is bounded, and the latest count.
+        (0..=MAX_HELD as u16).for_each(|port| l.hold(peer(port)));
+        assert_eq!(l.held.len(), MAX_HELD);
+        assert!(l.held.contains_key(&peer(MAX_HELD as u16)));
         Ok(())
     }
 }

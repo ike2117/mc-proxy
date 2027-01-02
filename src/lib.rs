@@ -12,6 +12,7 @@ pub mod feeds;
 pub mod geoip;
 mod grants;
 mod http;
+pub mod human;
 pub mod mc_protocol;
 pub mod metrics;
 pub mod ppv2;
@@ -31,7 +32,12 @@ use blocklist::{contains, memory::MemoryBlocklist, Blocklist, Full, Ipv4Range, R
 use config::Config;
 use feeds::{Loaded, Purpose};
 use ratelimit::{Counts, Rates};
-use std::{net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::Ipv4Addr,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio::{net::TcpListener, sync::Mutex, task::JoinSet, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -43,6 +49,8 @@ pub struct RuntimeState {
     /// When to refresh `external`. `None` while there is nothing to refresh.
     refresh_at: Option<Instant>,
     pub firewall: Arc<dyn Blocklist>,
+    /// What `attach` lists of the config. Built when it first asks.
+    servers: OnceLock<admin::Servers>,
 }
 impl RuntimeState {
     /// Reads the config and opens its databases.
@@ -73,6 +81,7 @@ impl RuntimeState {
             external: std::mem::take(&mut loaded.ranges),
             refresh_at: loaded.due,
             firewall,
+            servers: OnceLock::new(),
         }
     }
     pub fn allowed(&self, ip: Ipv4Addr) -> bool {
@@ -359,13 +368,12 @@ impl App {
         ensure!(!self.stop.is_cancelled(), "proxy stopping");
         let s = self.state.load_full();
         ensure!(force || !self.immune(ip), "address is allowlisted");
-        s.firewall
-            .ban_ipv4(ip, Duration::from_secs(secs), reason)
-            .await?;
+        let (begun, ttl) = (Instant::now(), Duration::from_secs(secs));
+        s.firewall.ban_ipv4(ip, ttl, reason).await?;
         tracing::info!(%ip,secs,reason,"ban added");
         let text = format!("{reason} for {}", tracker::span(secs));
         self.tracker.event("ban", Some(ip), &text);
-        self.tracker.banned(ip, Duration::from_secs(secs), reason);
+        self.tracker.banned(ip, begun + ttl, reason);
         // The firewall lets an allowlisted address through, and a dry run blocks nobody.
         if !s.config.dry_run && !self.immune(ip) {
             self.tracker.disconnect(ip);
@@ -436,6 +444,7 @@ impl App {
             external: std::mem::take(&mut loaded.ranges),
             refresh_at: loaded.due,
             firewall: old.firewall.clone(),
+            servers: OnceLock::new(),
         }));
         self.feeds.publish(loaded);
         self.feeds.store(&file).await;
@@ -532,6 +541,7 @@ mod tests {
             external: vec![],
             refresh_at,
             firewall: old.firewall.clone(),
+            servers: OnceLock::new(),
         }));
     }
     #[tokio::test]

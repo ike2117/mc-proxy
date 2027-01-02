@@ -10,7 +10,7 @@ const COMMANDS: [&str; 9] = [
 ];
 const DEFAULT_BAN: u64 = 3600;
 const MAX_BAN: u64 = 31536000;
-pub const HELP: [&str; 11] = [
+pub const HELP: [&str; 12] = [
     "ban PLAYER|IP [TIME] [REASON]  for 30m, 12h or 7d. Default 1h",
     "unban IP",
     "kick PLAYER   disconnect once, they may rejoin",
@@ -22,6 +22,7 @@ pub const HELP: [&str; 11] = [
     "PLAYER is a name or #ID. Tab completes it, the selected player first",
     "Up/Down select a player, PgUp/PgDn scroll this log",
     "Names are what clients claim. The proxy cannot verify them",
+    "Addresses with a ? (UDP) can be forged. To ban one anyway, type the IP",
 ];
 
 #[derive(Debug, PartialEq)]
@@ -65,14 +66,18 @@ fn named<'a>(name: &'a str, players: &'a [Player]) -> impl Iterator<Item = &'a P
 fn find<'a>(word: &str, players: &'a [Player]) -> Result<&'a Player, String> {
     if let Some(id) = word.strip_prefix('#') {
         let player = players.iter().find(|p| id.parse() == Ok(p.id));
-        return player.ok_or_else(|| format!("no player {word}"));
+        return player.ok_or_else(|| {
+            format!("no player {word} when you began this line. Clear it and type again")
+        });
     }
     let same: Vec<_> = players
         .iter()
         .filter(|p| named(word, std::slice::from_ref(p)).next().is_some())
         .collect();
     match same[..] {
-        [] => Err(format!("no player {word}")),
+        [] => Err(format!(
+            "no player {word} when you began this line. Clear it and type again"
+        )),
         [player] => Ok(player),
         _ => {
             let list = same.iter().take(5).map(|p| format!("#{} {}", p.id, p.ip));
@@ -81,11 +86,19 @@ fn find<'a>(word: &str, players: &'a [Player]) -> Result<&'a Player, String> {
         }
     }
 }
-fn ban(target: &str, rest: &[&str], players: &[Player]) -> Result<Command, String> {
-    let ip = match target.parse::<Ipv4Addr>() {
-        Ok(ip) => ip,
-        Err(_) => find(target, players)?.ip,
+/// The proxy looks up the current address of a player itself. It must have proven that one,
+/// because a forger could otherwise have somebody else banned.
+fn ban(target: &str, rest: &[&str], players: &[Player], run: u32) -> Result<Command, String> {
+    let ip = target.parse::<Ipv4Addr>().ok();
+    let player = match ip {
+        Some(_) => None,
+        None => Some(find(target, players)?),
     };
+    if let Some(Player { id, ip, .. }) = player.filter(|p| !p.kind.proven()) {
+        return Err(format!(
+            "the address of #{id} can be forged. To ban it anyway: ban {ip}"
+        ));
+    }
     let timed = rest
         .first()
         .filter(|word| word.starts_with(|c: char| c.is_ascii_digit()));
@@ -94,21 +107,31 @@ fn ban(target: &str, rest: &[&str], players: &[Player]) -> Result<Command, Strin
         None => DEFAULT_BAN,
     };
     let reason = rest[usize::from(timed.is_some())..].join(" ");
-    let request = Request::Ban {
-        ip,
-        ttl_secs,
-        reason: if reason.is_empty() {
-            "manual".into()
-        } else {
-            reason
-        },
-        force: false,
+    let reason = if reason.is_empty() {
+        "manual".into()
+    } else {
+        reason
     };
-    let done = format!("banned {ip} for {}", span(ttl_secs));
+    let request = match (ip, player) {
+        (Some(ip), _) => Request::Ban {
+            ip,
+            ttl_secs,
+            reason,
+            force: false,
+        },
+        (None, Some(player)) => Request::BanPlayer {
+            run,
+            id: player.id,
+            ttl_secs,
+            reason,
+        },
+        (None, None) => return Err(format!("no player {target}")),
+    };
+    let done = format!("banned {target} for {}", span(ttl_secs));
     Ok(Command::Send(request, done))
 }
-/// Reads a line. An error says what is wrong with it.
-pub fn parse(line: &str, players: &[Player]) -> Result<Command, String> {
+/// Reads a line. An error says what is wrong with it. The players are those of that run.
+pub fn parse(line: &str, players: &[Player], run: u32) -> Result<Command, String> {
     let words: Vec<_> = line.split_ascii_whitespace().collect();
     Ok(match words[..] {
         ["help"] => Command::Help,
@@ -124,13 +147,13 @@ pub fn parse(line: &str, players: &[Player]) -> Result<Command, String> {
         ["kick", target] => {
             let player = find(target, players)?;
             let done = format!("kicked {}", handle(player, players));
-            Command::Send(Request::Kick { id: player.id }, done)
+            Command::Send(Request::Kick { run, id: player.id }, done)
         }
         ["unban", ip] => {
             let ip = ip.parse().map_err(|_| "usage: unban IP")?;
             Command::Send(Request::Unban { ip }, format!("unbanned {ip}"))
         }
-        ["ban", target, ref rest @ ..] => return ban(target, rest, players),
+        ["ban", target, ref rest @ ..] => return ban(target, rest, players, run),
         ["ban"] => return Err("usage: ban PLAYER|IP [TIME] [REASON]".into()),
         ["kick", ..] => return Err("usage: kick PLAYER".into()),
         ["unban", ..] => return Err("usage: unban IP".into()),
@@ -150,10 +173,12 @@ pub fn complete(
     let all: Vec<String> = match words[..] {
         [] => COMMANDS.map(String::from).into(),
         ["kick" | "ban"] => {
-            let order = selected.into_iter().chain(players);
+            // An address that may be forged has to be typed.
+            let fits = |p: &&Player| words[0] == "kick" || p.kind.proven();
+            let order = selected.into_iter().chain(players).filter(fits);
             let mut all: Vec<_> = order.map(|p| handle(p, players)).collect();
             if words[0] == "ban" {
-                all.extend(players.iter().map(|p| p.ip.to_string()));
+                all.extend(players.iter().filter(fits).map(|p| p.ip.to_string()));
             }
             all
         }
@@ -174,8 +199,9 @@ pub fn complete(
 mod tests {
     use super::{super::tests::player, *};
 
+    const RUN: u32 = 7;
     fn sent(line: &str, players: &[Player]) -> Result<Request, String> {
-        match parse(line, players)? {
+        match parse(line, players, RUN)? {
             Command::Send(request, _) => Ok(request),
             other => Err(format!("{other:?}")),
         }
@@ -183,21 +209,30 @@ mod tests {
     #[test]
     fn bans_take_a_player_or_address_time_and_reason() {
         let players = [player(1, Some("Steve")), player(2, None)];
-        let expect = |ip, ttl_secs, reason: &str| {
-            let (reason, force) = (reason.into(), false);
-            Ok(Request::Ban {
-                ip,
+        let steve = |ttl_secs, reason: &str| {
+            Ok(Request::BanPlayer {
+                run: RUN,
+                id: 1,
                 ttl_secs,
-                reason,
-                force,
+                reason: reason.into(),
             })
         };
-        let (one, two) = (players[0].ip, players[1].ip);
-        assert_eq!(sent("ban steve", &players), expect(one, 3600, "manual"));
-        assert_eq!(sent("ban #2 7d", &players), expect(two, 604800, "manual"));
+        assert_eq!(sent("ban steve", &players), steve(3600, "manual"));
+        assert_eq!(sent("ban #1 7d", &players), steve(604800, "manual"));
+        assert_eq!(sent("ban Steve rude", &players), steve(3600, "rude"));
+        // Anybody may have sent from there, so only the address itself bans it.
+        let two = players[1].ip;
+        let error = sent("ban #2 7d", &players).err().unwrap_or_default();
+        assert!(error.ends_with(&format!("ban {two}")), "{error}");
+        let (reason, force) = ("very rude".into(), false);
+        let expected = Request::Ban {
+            ip: two,
+            ttl_secs: 90,
+            reason,
+            force,
+        };
         let line = format!("ban {two} 90 very  rude");
-        assert_eq!(sent(&line, &players), expect(two, 90, "very rude"));
-        assert_eq!(sent("ban Steve rude", &players), expect(one, 3600, "rude"));
+        assert_eq!(sent(&line, &players), Ok(expected));
         for bad in ["ban", "ban Alex", "ban #3", "ban Steve 0", "ban Steve 1y"] {
             assert!(sent(bad, &players).is_err(), "{bad}");
         }
@@ -210,16 +245,19 @@ mod tests {
         let error = sent("kick Steve", &players).err().unwrap_or_default();
         assert!(error.contains("#1") && error.contains("#2"), "{error}");
         assert!(sent("ban steve", &players).is_err());
-        assert_eq!(sent("kick #2", &players), Ok(Request::Kick { id: 2 }));
+        assert_eq!(
+            sent("kick #2", &players),
+            Ok(Request::Kick { run: RUN, id: 2 })
+        );
         let offered = complete("kick ", &players, Some(&players[1]), &[]);
         assert_eq!(offered, ["#2", "#1"]);
     }
     #[test]
     fn other_commands() {
-        assert_eq!(parse(" help ", &[]), Ok(Command::Help));
-        assert_eq!(parse("bans 2", &[]), Ok(Command::Bans(1)));
+        assert_eq!(parse(" help ", &[], RUN), Ok(Command::Help));
+        assert_eq!(parse("bans 2", &[], RUN), Ok(Command::Bans(1)));
         for bad in ["bans 0", "kick", "unban x", "reload now", "stop", ""] {
-            assert!(parse(bad, &[]).is_err(), "{bad}");
+            assert!(parse(bad, &[], RUN).is_err(), "{bad}");
         }
     }
     #[test]
@@ -233,5 +271,9 @@ mod tests {
         assert_eq!(offer("ban Steve 1"), ["10m", "1h", "1d"]);
         assert_eq!(offer("unban "), ["192.0.2.1"]);
         assert!(offer("reload ").is_empty());
+        let players = [player(1, Some("Steve")), player(2, None)];
+        let offer = |line| complete(line, &players, Some(&players[1]), &[]);
+        assert_eq!(offer("kick "), ["#2", "Steve"]);
+        assert_eq!(offer("ban "), ["Steve", "192.0.2.1"]);
     }
 }
