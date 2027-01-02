@@ -52,18 +52,18 @@ Skip this step if the Minecraft server runs on the VPS itself (use `127.0.0.1` e
 
 **Where:** Both machines
 
-Check that `10.10.0.0/24` is unused (`ip route`). Then generate a key pair on **each** machine (only exchange the `.pub` keys):
+The tunnel interface is called `mc-proxy`, so it does not clash with a WireGuard setup you already have. Installs made with version 0.1.0 use `wg0`: keep it, and read `wg0` wherever this guide says `mc-proxy` as the interface. Check that `10.10.0.0/24` is unused (`ip route`), and that nothing else on the VPS listens on UDP `51820` (`sudo ss -lnup`). Then generate a key pair on **each** machine (only exchange the `.pub` keys):
 
 ```sh
 sudo install -d -m 700 /etc/wireguard
-sudo sh -c 'cd /etc/wireguard && umask 077 && { test -e wg0.key || wg genkey > wg0.key; } && wg pubkey < wg0.key > wg0.pub'
-sudo cat /etc/wireguard/wg0.pub    # the public key, for the other machine
-sudo cat /etc/wireguard/wg0.key    # the private key, for this machine's wg0.conf
+sudo sh -c 'cd /etc/wireguard && umask 077 && { test -e mc-proxy.key || wg genkey > mc-proxy.key; } && wg pubkey < mc-proxy.key > mc-proxy.pub'
+sudo cat /etc/wireguard/mc-proxy.pub    # the public key, for the other machine
+sudo cat /etc/wireguard/mc-proxy.key    # the private key, for this machine's mc-proxy.conf
 ```
 
-Create each file below with `sudo nano /etc/wireguard/wg0.conf`, then run `sudo chmod 600 /etc/wireguard/wg0.conf`.
+Create each file below with `sudo nano /etc/wireguard/mc-proxy.conf`, then run `sudo chmod 600 /etc/wireguard/mc-proxy.conf`.
 
-**Where:** VPS — `/etc/wireguard/wg0.conf` (replace `<...>`):
+**Where:** VPS — `/etc/wireguard/mc-proxy.conf` (replace `<...>`):
 
 ```ini
 [Interface]
@@ -77,7 +77,7 @@ PublicKey = <HOME_PUBLIC_KEY>
 AllowedIPs = 10.10.0.2/32
 ```
 
-**Where:** Home server — `/etc/wireguard/wg0.conf` (replace `<...>`):
+**Where:** Home server — `/etc/wireguard/mc-proxy.conf` (replace `<...>`):
 
 ```ini
 [Interface]
@@ -95,17 +95,17 @@ PersistentKeepalive = 25
 **Where:** VPS first, then home server
 
 ```sh
-sudo systemctl enable --now wg-quick@wg0
+sudo systemctl enable --now wg-quick@mc-proxy
 ```
 
 **Check on VPS:**
 
 ```sh
-sudo wg show wg0
+sudo wg show mc-proxy
 ip route get 10.10.0.2
 ```
 
-You should see a recent `latest handshake:` line and a route via `dev wg0 src 10.10.0.1`. (Templates live in [deploy/wireguard/](../deploy/wireguard/).)
+You should see a recent `latest handshake:` line and a route via `dev mc-proxy src 10.10.0.1`. (Templates live in [deploy/wireguard/](../deploy/wireguard/).)
 
 ## 4. Configure the Java server
 
@@ -142,7 +142,7 @@ All remaining commands on the VPS run from this directory. If `docker` says perm
 
 **Where:** VPS
 
-Replace `config/config.toml` with:
+Create `config/config.toml` with the following. Git ignores this file, so upgrades leave it alone. Every option is shown in [config.example.toml](../config/config.example.toml).
 
 ```toml
 listen_addr = "0.0.0.0:25565"
@@ -344,7 +344,7 @@ cloud-init status --wait
 sudo cat /root/mc-proxy-next-steps.txt
 ```
 
-If setup fails, check `/var/log/cloud-init-output.log`, fix `/etc/mc-proxy-setup.env`, and re-run `sudo mc-proxy-setup`.
+If setup fails, check `/var/log/cloud-init-output.log`, fix `/etc/mc-proxy-setup.env`, and re-run `sudo mc-proxy-setup`. It never overwrites an existing config. To generate it again from the settings, delete `/opt/mc-proxy/config/config.toml` first.
 
 ### Kernel tuning
 
@@ -409,7 +409,7 @@ ListenPort = 24454
 Target = 127.0.0.1:24454
 ```
 
-**3. Where:** VPS. In `/etc/wireguard/wg0.conf`, use the key from the game server's `wireguard.pub`:
+**3. Where:** VPS. In `/etc/wireguard/mc-proxy.conf`, use the key from the game server's `wireguard.pub`:
 
 ```ini
 [Peer]
@@ -417,7 +417,7 @@ PublicKey = <KEY_FROM_wireguard.pub>
 AllowedIPs = 10.10.0.2/32
 ```
 
-Then run `sudo systemctl restart wg-quick@wg0`.
+Then run `sudo systemctl restart wg-quick@mc-proxy`.
 
 **4. Where:** Game server. Tell the server to trust `127.0.0.1`, because that is where tunnel connections come from. **Do not use `10.10.0.1` here.**
 
@@ -435,7 +435,7 @@ Then run `sudo systemctl restart wg-quick@wg0`.
 
 Trusting `127.0.0.1` is only safe if no one else can run programs on that machine.
 
-**5. Where:** Game server, then VPS. Restart the game server. On the VPS, `sudo wg show wg0` should list a `latest handshake:`. In mc-proxy's config the route is the same as in step 6:
+**5. Where:** Game server, then VPS. Restart the game server. On the VPS, `sudo wg show mc-proxy` should list a `latest handshake:`. In mc-proxy's config the route is the same as in step 6:
 
 ```toml
 [routes."mc.example.com"]
@@ -449,18 +449,32 @@ If Docker uses `userns-remap`, add `userns_mode: host` to `docker-compose.overri
 
 ### Upgrade and rollback
 
-Restarts disconnect Java players and clear all bans; Bedrock players usually resume.
+Restarts disconnect Java players and clear all bans; Bedrock players usually resume. With cloud-init, run these in `/opt/mc-proxy` and put `sudo` in front of each command.
 
 ```sh
 docker compose exec mc-proxy mc-proxy --version   # note current version (or tag local image)
-git commit -m "Local config" config/config.toml   # if you edited the tracked config
-git pull --rebase
+git pull --ff-only
 docker compose pull                               # or: docker compose build
 docker compose run --rm mc-proxy check
-docker compose up -d
+docker compose up -d                              # only if check passed
 ```
 
-Check [CONFIGURATION.md](CONFIGURATION.md) if `check` reports unknown options. To roll back, pin the previous `image:` in `docker-compose.override.yml` (without `pull_policy`) and run `docker compose up -d --no-build`.
+Your `config/config.toml` is not touched. Check [CONFIGURATION.md](CONFIGURATION.md) if `check` reports unknown options.
+
+To roll back, pin the previous `image:` in `docker-compose.override.yml` (without `pull_policy`) and run `docker compose up -d --no-build`. Remove the pin before the next upgrade.
+
+#### Once, if your copy tracks `config.toml`
+
+Version 0.1.0 kept `config/config.toml` in git, so a plain pull fails or removes it. Do this once in place of `git pull`, then continue with `docker compose pull`. **`git reset --hard` discards every local commit and every edit to tracked files.** If you changed anything besides the config, save that too.
+
+```sh
+cp -p config/config.toml config.toml.bak
+git fetch
+git reset --hard origin/main
+mv config.toml.bak config/config.toml
+```
+
+If you installed with cloud-init, also run `sudo rm /usr/local/sbin/mc-proxy-setup`. The old copy of that script would overwrite your config if you ran it again.
 
 ### Remove
 

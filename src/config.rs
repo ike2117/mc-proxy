@@ -450,7 +450,7 @@ mod tests {
             [crate::feeds::DEFAULT_SOURCE]
         );
         // The sample config shows the same paths.
-        let sample = Config::read(Path::new("config/config.toml"))?;
+        let sample = Config::read(Path::new("config/config.example.toml"))?;
         assert_eq!(c.geoip.country_db_path, sample.geoip.country_db_path);
         assert_eq!(c.geoip.asn_db_path, sample.geoip.asn_db_path);
         // Countries have no default. It would change who a policy without any lets in.
@@ -465,7 +465,7 @@ mod tests {
         let doc = std::fs::read_to_string("docs/HANDOFF.md")?;
         let start = doc.find("```toml\nlisten_addr").context("no sample")? + 8;
         let end = start + doc[start..].find("```").context("no end")?;
-        let sample = std::fs::read_to_string("config/config.toml")?;
+        let sample = std::fs::read_to_string("config/config.example.toml")?;
         // The same settings, whatever the comments say.
         let table = |raw: &str| toml::from_str::<toml::Table>(raw);
         assert_eq!(table(&doc[start..end])?, table(&sample)?);

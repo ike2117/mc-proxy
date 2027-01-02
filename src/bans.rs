@@ -168,7 +168,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn worker_drains_multiple_batches() -> Result<()> {
         let fw = Arc::new(MemoryBlocklist::default());
-        let app = App::start("config/config.toml".into(), fw.clone()).await?;
+        let app = App::start("config/config.example.toml".into(), fw.clone()).await?;
         let mut replies = Vec::new();
         for i in 0..BATCH * 2 + 1 {
             let (reply, rx) = oneshot::channel();

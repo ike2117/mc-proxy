@@ -232,10 +232,10 @@ Implement a lightweight, bounded UDP session forwarder (`src/udp_proxy.rs`) supp
 
 ## 10. WireGuard Backend Tunnel Setup (Encrypted Routing)
 
-Do **not** embed WireGuard inside the Rust binary. Use Linux 6.x's native kernel WireGuard module on the proxy host and backend hosts, managed by `wg-quick@wg0`.
+Do **not** embed WireGuard inside the Rust binary. Use Linux 6.x's native kernel WireGuard module on the proxy host and backend hosts, managed by `wg-quick@mc-proxy`.
 
 * **Topology:**
-  * Proxy host runs `wg0` (e.g., `10.10.0.1/24`, UDP listen port `51820`).
+  * Proxy host runs `mc-proxy` (e.g., `10.10.0.1/24`, UDP listen port `51820`).
   * Each backend Minecraft host joins as a WireGuard peer (e.g., `10.10.0.2/32`, `10.10.0.3/32`).
 * **MTU Requirement:** Set `MTU = 1420` on both proxy and backend WireGuard interfaces to prevent fragmentation of large Minecraft chunk packets. NetherNet datagrams fit with the 28-byte PPv2 header (at most 1,249 bytes measured), so Geyser needs no MTU change. Its `mtu` option affects only RakNet. For a RakNet route with PPv2, set it to `1360` or lower.
 * **Proxy Integration:** Point `routes.<host>.target` and `udp_routes[].target` directly at the backend's WireGuard IP (e.g., `"10.10.0.2:25566"`, `"10.10.0.2:19132"`, `"10.10.0.2:24454"`). The kernel encrypts backend traffic transparently while PPv2 preserves the player's real public IP.

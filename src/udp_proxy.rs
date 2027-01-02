@@ -912,7 +912,7 @@ mod tests {
     /// first session has not noticed yet.
     async fn moves(target: u16, next: u16) -> Result<bool> {
         let firewall = Arc::new(MemoryBlocklist::default());
-        let app = App::start("config/config.toml".into(), firewall).await?;
+        let app = App::start("config/config.example.toml".into(), firewall).await?;
         app.state.store(Arc::new(state(&app, target).await?));
         let join = join("serv", PASSWORD).ok_or_else(|| anyhow::anyhow!("no join"))?;
         let limits = app.state.load().config.limits.clone();
@@ -944,7 +944,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_late_answer_does_not_confirm_a_trial() -> Result<()> {
         let firewall = Arc::new(MemoryBlocklist::default());
-        let app = App::start("config/config.toml".into(), firewall).await?;
+        let app = App::start("config/config.example.toml".into(), firewall).await?;
         let state = state(&app, 1).await?;
         let front = bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
         app.state.store(Arc::new(state));
