@@ -1,6 +1,10 @@
 # Configuration
 
+[README](../README.md) · [Deployment](DEPLOYMENT.md) · **Configuration** · [Operations](OPERATIONS.md)
+
 Reference for `config.toml`, CLI flags, and environment variables. For step-by-step setup, see [DEPLOYMENT.md](DEPLOYMENT.md).
+
+**Contents:** [Basics](#basics) · [Top-level options](#top-level-options) · [Java routes](#java-routes) · [Bedrock and other UDP](#bedrock-and-other-udp) · [`[limits]`](#limits) · [`[geoip]`](#geoip) · [`[external_blocklists]`](#external_blocklists) · [CLI and environment](#cli-and-environment)
 
 ## Basics
 
@@ -9,7 +13,8 @@ Reference for `config.toml`, CLI flags, and environment variables. For step-by-s
 * Unknown options are errors.
 * Addresses are IPv4 `ip:port` (no hostnames as targets). Use `0.0.0.0` to bind all interfaces.
 * Top-level options must appear before the first `[section]`.
-* Full sample: [config/config.example.toml](../config/config.example.toml). Copy it to `config/config.toml`, which git ignores.
+> [!TIP]
+> Copy [config/config.example.toml](../config/config.example.toml) to `config/config.toml`, which git ignores. Run `docker compose run --rm mc-proxy check` before reloading.
 
 Example of a small working config:
 
@@ -173,7 +178,8 @@ All fields are optional; defaults fit a small server. Limits are `1..=86400000` 
 | `username_login_per_60s`, `username_login_burst` | `5`, `8` | Close | Logins per username (any IP) |
 | `max_ratelimit_entries` | `65536` (max) | — | Cap per limiter table (oldest evicted) |
 
-Above ~230 `global_conn_per_sec` to one backend, Linux can run out of ephemeral ports (28,232 default). Enable `net.ipv4.tcp_tw_reuse = 1` if needed (see [deploy/99-mc-proxy.conf](../deploy/99-mc-proxy.conf)).
+> [!NOTE]
+> Above ~230 `global_conn_per_sec` to one backend, Linux can run out of ephemeral ports (28,232 default). Enable `net.ipv4.tcp_tw_reuse = 1` if needed (see [deploy/99-mc-proxy.conf](../deploy/99-mc-proxy.conf)).
 
 ### UDP sessions
 
@@ -228,7 +234,10 @@ Uses MaxMind GeoLite2 `.mmdb` files. Update externally (e.g. `geoipupdate`), kee
 
 Unknown IPs fail allowlists and pass blocklists.
 
-Example: only let in the US and Canada. Put `GeoLite2-Country.mmdb` in `config/geoip/` first. **Everyone else is banned.**
+Example: only let in the US and Canada. Put `GeoLite2-Country.mmdb` in `config/geoip/` first.
+
+> [!WARNING]
+> With `country_mode = "allowlist"`, **everyone not in `countries` (and not allowlisted) is banned.** An empty `countries` list bans everyone.
 
 ```toml
 [geoip]

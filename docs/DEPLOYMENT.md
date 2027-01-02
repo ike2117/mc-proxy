@@ -1,5 +1,7 @@
 # Deployment
 
+[README](../README.md) · **Deployment** · [Configuration](CONFIGURATION.md) · [Operations](OPERATIONS.md)
+
 Follow steps 1–10 in order to get one Java Minecraft server running behind a Linux VPS with Docker and WireGuard. Optional extras (Bedrock, voice chat, modded servers, upgrades) are at the bottom. On a new Ubuntu 24.04 VPS, [cloud-init](#cloud-init-ubuntu-2404) can do most of the VPS work for you.
 
 Placeholders used below:
@@ -11,15 +13,25 @@ Placeholders used below:
 | `10.10.0.1` | VPS address inside the WireGuard tunnel |
 | `10.10.0.2` | Home server address inside the WireGuard tunnel |
 
+<details>
+<summary><strong>Contents</strong></summary>
+
+* Setup steps: [1. Requirements](#1-check-requirements) · [2. Firewall](#2-open-firewall-ports) · [3. WireGuard](#3-connect-vps-and-home-server-with-wireguard) · [4. Java server](#4-configure-the-java-server) · [5. Get mc-proxy](#5-get-mc-proxy) · [6. Config](#6-write-the-config) · [7. Permissions](#7-set-directory-permissions) · [8. Validate](#8-validate-the-config) · [9. Dry run](#9-start-in-dry-run-mode-and-join) · [10. Enforce](#10-turn-on-enforcement)
+* [Optional setups](#optional-setups): [Bedrock (Geyser)](#bedrock-through-geyser) · [Voice chat](#voice-chat) · [Extra / modded Java](#extra-or-modded-java-servers) · [Build from source](#build-from-source) · [Cloud-init](#cloud-init-ubuntu-2404) · [Kernel tuning](#kernel-tuning) · [Non-root backend](#non-root-backend-mods) · [Docker `userns-remap`](#docker-userns-remap) · [Upgrade & rollback](#upgrade-and-rollback) · [Remove](#remove) · [Run without Docker](#run-without-docker)
+
+</details>
+
 ## 1. Check requirements
 
 **Where:** VPS and home server
 
 * **VPS:** Linux with nftables, a public IPv4 address, root Docker with Compose (`docker compose`), `git`, and `wireguard-tools`.
-  * Rootless Docker does not work with `dry_run = false` (no host `NET_ADMIN`).
-  * Only one mc-proxy instance can run per network namespace (it owns `inet mc_stealth_proxy`).
-  * Do not put a CDN, load balancer, or another proxy in front of mc-proxy—everyone would share one IP and get banned together.
 * **Home server:** Linux with `wireguard-tools` (for non-root/Pterodactyl hosting, see [Non-root backend](#non-root-backend-mods)).
+
+> [!NOTE]
+> * Rootless Docker does not work with `dry_run = false` (no host `NET_ADMIN`).
+> * Only one mc-proxy instance can run per network namespace (it owns `inet mc_stealth_proxy`).
+> * Do not put a CDN, load balancer, or another proxy in front of mc-proxy—everyone would share one IP and get banned together.
 
 On Ubuntu or Debian, install the tools like this (for Docker, follow [Docker's install guide](https://docs.docker.com/engine/install/)):
 
@@ -35,10 +47,12 @@ sudo apt install wireguard-tools       # home server
 
 Allow these inbound from anywhere:
 
-* `25565/tcp` — Java
-* `51820/udp` — WireGuard
-* `19132/tcp` and `19132/udp` — only if using Bedrock
-* `24454/udp` — only if using Simple Voice Chat
+| Port | Protocol | Purpose |
+| --- | --- | --- |
+| `25565` | TCP | Java Edition |
+| `51820` | UDP | WireGuard tunnel |
+| `19132` | TCP & UDP | Bedrock (only if used) |
+| `24454` | UDP | Simple Voice Chat (only if used) |
 
 Leave `9090/tcp` (metrics) closed; it only binds to loopback.
 
@@ -52,7 +66,10 @@ Skip this step if the Minecraft server runs on the VPS itself (use `127.0.0.1` e
 
 **Where:** Both machines
 
-The tunnel interface is called `mc-proxy`, so it does not clash with a WireGuard setup you already have. Installs made with version 0.1.0 use `wg0`: keep it, and read `wg0` wherever this guide says `mc-proxy` as the interface. Check that `10.10.0.0/24` is unused (`ip route`), and that nothing else on the VPS listens on UDP `51820` (`sudo ss -lnup`). Then generate a key pair on **each** machine (only exchange the `.pub` keys):
+The tunnel interface is called `mc-proxy`, so it does not clash with a WireGuard setup you already have. Check that `10.10.0.0/24` is unused (`ip route`), and that nothing else on the VPS listens on UDP `51820` (`sudo ss -lnup`). Then generate a key pair on **each** machine (only exchange the `.pub` keys):
+
+> [!NOTE]
+> Installs made with version 0.1.0 use `wg0`: keep it, and read `wg0` wherever this guide says `mc-proxy` as the interface.
 
 ```sh
 sudo install -d -m 700 /etc/wireguard
@@ -113,7 +130,10 @@ You should see a recent `latest handshake:` line and a route via `dev mc-proxy s
 
 Set `server-port=25566` and keep `online-mode=true` in `server.properties`.
 
-Set PROXY protocol so the server sees real player IPs. **Both sides must match or nobody can join.**
+Set PROXY protocol so the server sees real player IPs.
+
+> [!WARNING]
+> Both sides must match or nobody can join.
 
 | Server | Backend setting | `proxy_protocol` in mc-proxy |
 | --- | --- | --- |
@@ -168,7 +188,8 @@ chmod 755 config config/feeds config/geoip
 chmod 644 config/config.toml
 ```
 
-`run/` must be owned by root with mode `700` (anyone who can write there controls the proxy). Files in `config/` must be world-readable (`644`) or root-owned—run `chmod 644 config/geoip/*.mmdb` after updating GeoIP databases.
+> [!CAUTION]
+> `run/` must be owned by root with mode `700` (anyone who can write there controls the proxy). Files in `config/` must be world-readable (`644`) or root-owned—run `chmod 644 config/geoip/*.mmdb` after updating GeoIP databases.
 
 ## 8. Validate the config
 
@@ -196,7 +217,8 @@ You should see `"message":"listening"` in the logs, and `"ok":true` with `"dry_r
 
 **Where:** DNS provider
 
-Create an `A` record for `mc.example.com` pointing to `<PROXY_PUBLIC_IP>`. Do **not** add an `AAAA` record (IPv4 only), and turn off any HTTP proxying.
+> [!IMPORTANT]
+> Create an `A` record for `mc.example.com` pointing to `<PROXY_PUBLIC_IP>`. Do **not** add an `AAAA` record (IPv4 only), and turn off any HTTP proxying.
 
 **Where:** Game client (from a network not in `allowlist_cidrs`)
 
@@ -234,7 +256,8 @@ curl -m 5 http://<PROXY_PUBLIC_IP>:25565/
 docker compose exec mc-proxy mc-proxy unban <TEST_IP>
 ```
 
-> **Warning:** Do not point a plain TCP port check/uptime monitor at port 25565. Opening and closing without sending a Minecraft handshake triggers a 30-minute ban. Use a Minecraft-aware monitor or add its IP to `allowlist_cidrs`.
+> [!WARNING]
+> Do not point a plain TCP port check/uptime monitor at port 25565. Opening and closing without sending a Minecraft handshake triggers a 30-minute ban. Use a Minecraft-aware monitor or add its IP to `allowlist_cidrs`.
 
 ## Optional setups
 
@@ -433,7 +456,8 @@ Then run `sudo systemctl restart wg-quick@mc-proxy`.
 * Paper or Velocity: turn on PROXY protocol as in [step 4](#4-configure-the-java-server).
 * Geyser: use `127.0.0.1` in place of `10.10.0.1` in [its config](#bedrock-through-geyser).
 
-Trusting `127.0.0.1` is only safe if no one else can run programs on that machine.
+> [!WARNING]
+> Trusting `127.0.0.1` is only safe if no one else can run programs on that machine.
 
 **5. Where:** Game server, then VPS. Restart the game server. On the VPS, `sudo wg show mc-proxy` should list a `latest handshake:`. In mc-proxy's config the route is the same as in step 6:
 
@@ -467,7 +491,10 @@ To roll back, pin the previous `image:` in `docker-compose.override.yml` and run
 
 #### Once, if your copy tracks `config.toml`
 
-Version 0.1.0 kept `config/config.toml` in git, so a plain pull fails or removes it. Do this once in place of `git pull`, then continue with `docker compose pull`. **`git reset --hard` discards every local commit and every edit to tracked files.** If you changed anything besides the config, save that too.
+Version 0.1.0 kept `config/config.toml` in git, so a plain pull fails or removes it. Do this once in place of `git pull`, then continue with `docker compose pull`.
+
+> [!CAUTION]
+> `git reset --hard` discards every local commit and every edit to tracked files. If you changed anything besides the config, save that too.
 
 ```sh
 cp -p config/config.toml config.toml.bak

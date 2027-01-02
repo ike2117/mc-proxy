@@ -1,6 +1,10 @@
 # Operations
 
+[README](../README.md) · [Deployment](DEPLOYMENT.md) · [Configuration](CONFIGURATION.md) · **Operations**
+
 Everyday commands, logs, troubleshooting, and security limits. For initial setup, see [DEPLOYMENT.md](DEPLOYMENT.md).
+
+**Contents:** [Admin commands](#admin-commands) · [Live screen](#live-screen) · [Reload and restart](#reload-and-restart) · [Reasons and bans](#reasons-and-bans) · [Logs](#logs) · [Metrics](#metrics) · [Bedrock sessions](#bedrock-sessions) · [Blocklist updates](#blocklist-updates) · [Troubleshooting](#troubleshooting) · [Known limits](#known-limits) · [Untested setups](#what-has-not-been-tested)
 
 ## Admin commands
 
@@ -24,7 +28,8 @@ Each except `attach` prints one JSON line (`"ok":true` or `"ok":false` with trun
 * `stats`, `servers [OFFSET]`, `bans [OFFSET]`, `players [AFTER]`, `events [AFTER]`, `kick RUN ID` and `ban-player RUN ID SECONDS [REASON]` are what `attach` uses. All but the last read memory and never start `nft`. Lists come 100 entries at a time. For the next page of players, pass the last `id`. `run` changes with each start of the proxy, so that an ID from before a restart cannot hit somebody else. `stats` also runs `wg show INTERFACE latest-handshakes`, at most every 10 s and only if the interface exists.
 * Inspect active kernel bans and TTLs: `sudo nft list set inet mc_stealth_proxy banned_v4`.
 
-Anyone who can write to `admin_socket` (mode `600` in root-owned `run/`) controls the proxy. Protocol: NDJSON, requests up to 1,024 bytes and replies up to 64 KiB per line.
+> [!CAUTION]
+> Anyone who can write to `admin_socket` (mode `600` in root-owned `run/`) controls the proxy. Protocol: NDJSON, requests up to 1,024 bytes and replies up to 64 KiB per line.
 
 ### Live screen
 
@@ -76,7 +81,8 @@ The check connects to each address every 10 s and closes the connection without 
 * **Paper, vanilla, Forge and others** have not been tested. They should not log a connection that closes before its first packet, but a server or plugin that logs every connection would show one line every 10 s with the address of the VPS, also with `proxy_protocol = true`, because no header is sent.
 * **Another mc-proxy** as the target would ban the VPS for 30 minutes (`malformed`), as with any port check. Add the VPS to its `allowlist_cidrs`. The same goes for a target that leads back to this mc-proxy by an address that the VPS does not have itself, such as its public one behind NAT. Addresses of its own are recognized and skipped.
 
-`mc-proxy attach --faces` also draws the skin of the selected Java player. It is off by default because it **sends the name of each Java player you select to Mojang** (`api.mojang.com`, `sessionserver.mojang.com`, `textures.minecraft.net`). The `attach` process asks, never the proxy, and keeps the last 256 answers until you quit. Your terminal needs 24-bit color.
+> [!NOTE]
+> `mc-proxy attach --faces` also draws the skin of the selected Java player. It is off by default because it **sends the name of each Java player you select to Mojang** (`api.mojang.com`, `sessionserver.mojang.com`, `textures.minecraft.net`). The `attach` process asks, never the proxy, and keeps the last 256 answers until you quit. Your terminal needs 24-bit color.
 
 ## Reload and restart
 
@@ -91,7 +97,8 @@ The check connects to each address every 10 s and closes the connection without 
 | Metric counters | stay | reset to 0 |
 | Feed cache | reused until due | reused until due |
 
-**Require restart** (`listener changes require restart`): changing `listen_addr`, `admin_socket`, `metrics_addr`, any signaling/UDP `listen_addr`, or adding/removing/reordering signaling or UDP routes.
+> [!IMPORTANT]
+> **Require restart** (`listener changes require restart`): changing `listen_addr`, `admin_socket`, `metrics_addr`, any signaling/UDP `listen_addr`, or adding/removing/reordering signaling or UDP routes.
 
 On `SIGTERM`/`SIGINT`, mc-proxy removes its socket and `inet mc_stealth_proxy` table. After a crash, the next startup replaces any leftover table.
 
@@ -270,4 +277,5 @@ If `udp_policy` increments, the client's UDP IP does not match an active Java lo
 * RakNet alongside NetherNet (`transport: both`) with real clients.
 * Linux kernels other than 6.12.
 
-Not implemented: edge TLS termination in mc-proxy (so Bedrock signaling is plain HTTP), `nxs` signaling proxying, SNI/IP-gate modes, and native Bedrock Dedicated Server (BDS) support.
+> [!NOTE]
+> Not implemented: edge TLS termination in mc-proxy (so Bedrock signaling is plain HTTP), `nxs` signaling proxying, SNI/IP-gate modes, and native Bedrock Dedicated Server (BDS) support.
