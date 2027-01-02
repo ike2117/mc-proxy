@@ -1,9 +1,13 @@
 use crate::config::{Backend, Config};
 use crate::proxy::Violation;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    time::{timeout_at, Instant},
+};
 
 pub const BAD: Violation = Violation("malformed", 1800);
 const LARGE: Violation = Violation("oversize", 900);
+const STALLED: Violation = Violation("handshake_timeout", 300);
 type Parsed<T> = Result<T, Violation>;
 
 pub fn normalize(host: &str) -> String {
@@ -54,6 +58,11 @@ pub fn status_end(head: &[u8]) -> Parsed<u64> {
     }
     u64::try_from(end).map_err(|_| BAD)
 }
+/// The first byte of a connection. An error means that the client has sent nothing at all.
+pub async fn first_byte(r: &mut (impl AsyncRead + Unpin), deadline: Instant) -> Parsed<u8> {
+    let read = timeout_at(deadline, r.read_u8()).await;
+    read.map_err(|_| STALLED)?.map_err(|_| BAD)
+}
 pub struct Frame<const N: usize> {
     bytes: [u8; N],
     start: usize,
@@ -100,23 +109,18 @@ impl Frame<517> {
     // Only FE, FE 01 and FE 01 FA indicate legacy pings. Replay other
     // prefixes through the normal frame decoder under the same deadline.
     pub async fn handshake(
+        first: u8,
         r: &mut (impl AsyncRead + Unpin),
         max: usize,
         ban: bool,
-        wait: std::time::Duration,
+        deadline: Instant,
     ) -> Parsed<Self> {
-        let deadline = tokio::time::Instant::now() + wait;
-        let stalled = Violation("handshake_timeout", 300);
-        let mut prefix = [0; 3];
-        prefix[0] = tokio::time::timeout_at(deadline, r.read_u8())
-            .await
-            .map_err(|_| stalled)?
-            .map_err(|_| BAD)?;
+        let mut prefix = [first, 0, 0];
         let mut used = 1;
         if prefix[0] == 0xfe {
             let legacy = Violation("legacy", if ban { 1800 } else { 0 });
             for expected in [0x01, 0xfa] {
-                let byte = match tokio::time::timeout_at(deadline, r.read_u8()).await {
+                let byte = match timeout_at(deadline, r.read_u8()).await {
                     Err(_) => return Err(legacy),
                     Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                         return Err(legacy)
@@ -135,9 +139,9 @@ impl Frame<517> {
             }
         }
         let mut stream = prefix[..used].chain(r);
-        tokio::time::timeout_at(deadline, Self::read(&mut stream, max))
+        timeout_at(deadline, Self::read(&mut stream, max))
             .await
-            .map_err(|_| Violation("handshake_timeout", 300))?
+            .map_err(|_| STALLED)?
     }
 
     /// Returns the backend, whether this is a status request and the hostname that was used.

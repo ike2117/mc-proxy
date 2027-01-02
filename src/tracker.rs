@@ -362,11 +362,15 @@ impl Tracker {
         );
         Ok(player.ip)
     }
-    /// Disconnects everything from an address that has been banned.
-    pub fn disconnect(&self, ip: Ipv4Addr) {
+    /// Disconnects everything from addresses that have been banned, which must be sorted.
+    pub fn disconnect(&self, ips: &[Ipv4Addr]) {
+        debug_assert!(ips.is_sorted());
         let mut players = self.0.players.lock();
-        let from = players.map.values_mut().filter(|c| c.player.ip == ip);
-        from.for_each(|c| c.end(Cut::Ban));
+        for c in players.map.values_mut() {
+            if ips.binary_search(&c.player.ip).is_ok() {
+                c.end(Cut::Ban);
+            }
+        }
     }
 }
 
@@ -505,11 +509,15 @@ mod tests {
         assert!(java_kicked.try_recv().is_err());
         assert!(t.kick(run, 1).is_ok() && java_kicked.try_recv() == Ok(Cut::Kick));
         assert!(bedrock_kicked.try_recv().is_err());
-        t.disconnect(IP);
-        for ended in [&mut bedrock_kicked, &mut voice_kicked] {
+        let others = [2, 4].map(|n| Ipv4Addr::new(192, 0, 2, n));
+        let (near, mut near_kicked) = t.join(others[0], 4, Kind::Java, None, "x");
+        let (far, mut far_kicked) = t.join(others[1], 5, Kind::Java, None, "x");
+        t.disconnect(&[IP, others[1]]);
+        for ended in [&mut bedrock_kicked, &mut voice_kicked, &mut far_kicked] {
             assert_eq!(ended.try_recv(), Ok(Cut::Ban));
         }
-        drop((java, bedrock, voice));
+        assert!(near_kicked.try_recv().is_err());
+        drop((java, bedrock, voice, near, far));
         let players = t.0.players.lock();
         assert!(players.map.is_empty() && players.listed.is_empty());
         assert_eq!(players.counts, [0; 4]);

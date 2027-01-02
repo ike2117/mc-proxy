@@ -1,7 +1,7 @@
 use crate::ratelimit::Capacity;
 use crate::{
     config::{Backend, Limits},
-    mc_protocol::{status_end, Frame, STATUS_HEAD},
+    mc_protocol::{first_byte, status_end, Frame, STATUS_HEAD},
     ppv2, signaling,
     tracker::Kind,
     App, RuntimeState,
@@ -152,6 +152,34 @@ struct Replay<'a> {
     first: Frame<517>,
     second: Frame<261>,
 }
+/// Reads the first packet. All of it has to arrive before one deadline.
+async fn first_packet(
+    app: &App,
+    s: &RuntimeState,
+    r: &mut TcpStream,
+    ip: Ipv4Addr,
+) -> Result<Frame<517>, Violation> {
+    let l = &s.config.limits;
+    // Asked before the wait, because a player may leave during it.
+    let playing = app.voice.active(ip);
+    let deadline = Instant::now() + ms(l.handshake_timeout_ms);
+    let first = first_byte(r, deadline).await.map_err(|violation| {
+        // Mods ping the server during the game, and may fail to send the request. It costs as
+        // much as one that arrives.
+        if playing && app.rates.lock().check(l, ip, None).is_ok() {
+            return Violation("silent_ping", 0);
+        }
+        violation
+    })?;
+    let (max, ban) = (l.max_handshake_bytes, s.config.drop_legacy_ping);
+    let frame = Frame::handshake(first, r, max, ban, deadline).await;
+    frame.map_err(|violation| {
+        if violation.0 == "legacy" && app.rates.lock().take_fallback(l, ip) {
+            return Violation("legacy_fallback", 0);
+        }
+        violation
+    })
+}
 async fn inspect<'a>(
     app: &App,
     s: &'a RuntimeState,
@@ -175,19 +203,7 @@ async fn inspect<'a>(
     if s.geo_blocked(ip) {
         return Err(Violation("geo", c.geoip.ban_ttl_secs));
     }
-    let first = Frame::handshake(
-        r,
-        l.max_handshake_bytes,
-        c.drop_legacy_ping,
-        ms(l.handshake_timeout_ms),
-    )
-    .await
-    .map_err(|violation| {
-        if violation.0 == "legacy" && app.rates.lock().take_fallback(l, ip) {
-            return Violation("legacy_fallback", 0);
-        }
-        violation
-    })?;
+    let first = first_packet(app, s, r, ip).await?;
     let (route, status, host) = first.route(c)?;
     let cap = if status { 5 } else { l.max_login_start_bytes };
     let second = timeout(ms(l.post_handshake_timeout_ms), Frame::read(r, cap))
@@ -283,8 +299,11 @@ async fn handle(app: Arc<App>, mut client: TcpStream, peer: SocketAddrV4) -> Res
     let packets = match inspect(&app, &s, &mut client, peer).await {
         Ok(p) => p,
         Err(violation) => {
-            // Closed for lack of room, perhaps before a status request.
-            if matches!(violation, Violation("global" | "concurrent", 0)) {
+            // Closed without an answer, perhaps to a status request.
+            if matches!(
+                violation,
+                Violation("global" | "concurrent" | "silent_ping", 0)
+            ) {
                 app.rates.lock().expect_fallback(&s.config.limits, ip);
             }
             return deny(&app, client, ip, violation).await;

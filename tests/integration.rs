@@ -1068,8 +1068,10 @@ async fn fe_prefix_preserves_violation_reason_and_ttl() -> Result<()> {
             (&[0xfe, 2], "malformed", 1800),
             (&[0xfe, 1, 3], "malformed", 1800),
         ] {
-            let mut stream = bytes;
-            let Err(violation) = Frame::<517>::handshake(&mut stream, 512, ban, WAIT).await else {
+            let (first, mut rest) = (bytes[0], &bytes[1..]);
+            let deadline = tokio::time::Instant::now() + WAIT;
+            let frame = Frame::<517>::handshake(first, &mut rest, 512, ban, deadline).await;
+            let Err(violation) = frame else {
                 anyhow::bail!("accepted invalid frame {bytes:?}");
             };
             assert_eq!((violation.0, violation.1), (reason, ttl));
@@ -2806,4 +2808,190 @@ async fn servers_follow_the_config_and_are_left_alone() -> Result<()> {
     assert_eq!(data(&s, Request::Servers { offset: 0 }).await?["total"], 2);
     assert!(timeout(QUIET, s.backend.accept()).await.is_err());
     s.close().await
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Silence {
+    Stall,
+    Close,
+    Reset,
+}
+const SILENCES: [Silence; 3] = [Silence::Stall, Silence::Close, Silence::Reset];
+/// Why connections were refused, in order.
+async fn refusals(s: &Server) -> Result<Vec<String>> {
+    let list = data(s, Request::Events { after: 0 }).await?;
+    let list = list["events"].as_array().cloned().unwrap_or_default();
+    let refused = list.iter().filter(|e| e["kind"] == "denied");
+    let text = refused.filter_map(|e| e["text"].as_str());
+    Ok(text.map(Into::into).collect())
+}
+/// Sends nothing, and expects to be refused for this reason.
+async fn silent(s: &Server, how: Silence, expected: &str) -> Result<()> {
+    let before = refusals(s).await?.len();
+    let mut c = TcpStream::connect(s.addr).await?;
+    match how {
+        Silence::Stall => closed(&mut c).await?,
+        Silence::Close => {
+            c.shutdown().await?;
+            closed(&mut c).await?;
+        }
+        Silence::Reset => {
+            socket2::SockRef::from(&c).set_linger(Some(Duration::ZERO))?;
+            drop(c);
+        }
+    }
+    for _ in 0..200 {
+        if let Some(reason) = refusals(s).await?.get(before) {
+            assert_eq!(reason, expected, "{how:?}");
+            return Ok(());
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    anyhow::bail!("{how:?} was not refused")
+}
+/// The reason for which a client without an excuse is banned.
+fn offense(how: Silence) -> &'static str {
+    match how {
+        Silence::Stall => "handshake_timeout",
+        Silence::Close | Silence::Reset => "malformed",
+    }
+}
+/// Waits for the only ban.
+async fn banned(s: &Server, reason: &str) -> Result<()> {
+    for _ in 0..200 {
+        let bans = data(s, Request::Bans { offset: 0 }).await?;
+        if bans["total"] == 1 {
+            assert_eq!(bans["bans"][0]["reason"], reason);
+            return Ok(());
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    anyhow::bail!("nobody was banned for {reason}")
+}
+async fn relays(c: &mut TcpStream, b: &mut TcpStream) -> Result<()> {
+    c.write_all(b"live").await?;
+    assert_eq!(timeout(WAIT, b.read_u32()).await??, 0x6c697665);
+    Ok(())
+}
+const SHORT: &str = "[limits]\nhandshake_timeout_ms=80\nstatus_burst=2\nstatus_per_10s=1";
+#[tokio::test]
+async fn a_silent_ping_of_a_player_is_not_banned() -> Result<()> {
+    for how in SILENCES {
+        let s = Server::run(SHORT).await?;
+        let (mut c, mut b) = s.login().await?;
+        players(&s, 1).await?;
+        silent(&s, how, "silent_ping").await?;
+        // One old ping may follow it.
+        s.denied(FALLBACK, false).await?;
+        assert_eq!(refusals(&s).await?, ["silent_ping", "legacy_fallback"]);
+        silent(&s, how, "silent_ping").await?;
+        assert_eq!(s.fw.active_ban_count().await?, 0);
+        relays(&mut c, &mut b).await?;
+        // The limit is used up, so this one is banned, which also ends the game.
+        silent(&s, how, offense(how)).await?;
+        banned(&s, offense(how)).await?;
+        closed(&mut b).await?;
+        closed(&mut c).await?;
+        s.close().await?;
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn silent_pings_and_status_requests_share_a_limit() -> Result<()> {
+    let s = Server::run(SHORT).await?;
+    let _player = s.login().await?;
+    players(&s, 1).await?;
+    drop(s.accept(&status(), &s.backend).await?);
+    silent(&s, Silence::Close, "silent_ping").await?;
+    s.denied(&status(), true).await?;
+    banned(&s, "status_rate").await?;
+    s.close().await
+}
+#[tokio::test]
+async fn only_a_player_who_sends_nothing_is_excused() -> Result<()> {
+    // Nobody plays, or has played until just now, or only asks for the status.
+    for before in 0..3 {
+        for how in SILENCES {
+            let s = Server::run(SHORT).await?;
+            let mut open = None;
+            match before {
+                1 => {
+                    drop(s.login().await?);
+                    players(&s, 0).await?;
+                    active_tcp(&s, 0).await?;
+                }
+                2 => open = Some(s.accept(&status(), &s.backend).await?),
+                _ => {}
+            }
+            silent(&s, how, offense(how)).await?;
+            banned(&s, offense(how)).await?;
+            drop(open);
+            s.close().await?;
+        }
+    }
+    // A single byte, and a stall after the handshake.
+    for (raw, reason) in [
+        (vec![16], "handshake_timeout"),
+        (handshake(HOST, 1), "post_timeout"),
+    ] {
+        let s = Server::run(&format!("{SHORT}\npost_handshake_timeout_ms=80")).await?;
+        let _player = s.login().await?;
+        s.denied(&raw, true).await?;
+        banned(&s, reason).await?;
+        s.close().await?;
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn the_first_byte_does_not_extend_the_deadline() -> Result<()> {
+    let s = Server::run("[limits]\nhandshake_timeout_ms=1000").await?;
+    let _player = s.login().await?;
+    let mut c = TcpStream::connect(s.addr).await?;
+    let start = tokio::time::Instant::now();
+    sleep(Duration::from_millis(700)).await;
+    c.write_all(&[16]).await?;
+    closed(&mut c).await?;
+    // A second deadline would end after 1700 ms.
+    assert!(start.elapsed() < Duration::from_millis(1500));
+    banned(&s, "handshake_timeout").await?;
+    s.close().await
+}
+#[tokio::test]
+async fn a_player_who_leaves_during_a_silent_ping_is_not_banned() -> Result<()> {
+    let s = Server::run("[limits]\nhandshake_timeout_ms=1000\nmax_concurrent_handshakes_per_ip=1")
+        .await?;
+    let player = s.login().await?;
+    let mut c = TcpStream::connect(s.addr).await?;
+    // There is no room for another one, so the proxy is waiting for data from the first.
+    silent(&s, Silence::Stall, "concurrent").await?;
+    drop(player);
+    active_tcp(&s, 0).await?;
+    assert_eq!(refusals(&s).await?, ["concurrent"]);
+    closed(&mut c).await?;
+    assert_eq!(refusals(&s).await?, ["concurrent", "silent_ping"]);
+    assert_eq!(s.fw.active_ban_count().await?, 0);
+    s.close().await
+}
+#[tokio::test]
+async fn an_automatic_ban_disconnects_unless_nothing_is_blocked() -> Result<()> {
+    for (extra, ends) in [
+        ("", true),
+        ("dry_run=true", false),
+        ("allowlist_cidrs=['127.0.0.1/32']", false),
+    ] {
+        let s = Server::run(extra).await?;
+        let (mut c, mut b) = s.login().await?;
+        players(&s, 1).await?;
+        s.denied(&[0], ends).await?;
+        if ends {
+            closed(&mut b).await?;
+            closed(&mut c).await?;
+            players(&s, 0).await?;
+            assert_eq!(kinds(&s).await?[..3], ["login", "denied", "ban"]);
+        } else {
+            relays(&mut c, &mut b).await?;
+        }
+        s.close().await?;
+    }
+    Ok(())
 }

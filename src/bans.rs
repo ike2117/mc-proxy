@@ -149,7 +149,13 @@ async fn commit(app: &App, requests: &[Request]) -> Result<Vec<Ipv4Addr>> {
         let text = format!("{reason} for {}", span(ttl.as_secs()));
         app.tracker.caused("ban", ip, &text);
     }
-    Ok(entries[committed..].iter().map(|e| e.0).collect())
+    let mut ips: Vec<_> = entries.iter().map(|e| e.0).collect();
+    let failed = ips.split_off(committed);
+    // Still under the lock, so that nobody who is unbanned and rejoins is cut off.
+    if !ips.is_empty() {
+        app.tracker.disconnect(&ips);
+    }
+    Ok(failed)
 }
 
 #[cfg(test)]

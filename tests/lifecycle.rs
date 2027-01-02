@@ -8,7 +8,7 @@ use mc_proxy::{
 };
 use std::{
     fs,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Arc,
@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::Notify,
     time::{sleep, timeout, Instant},
 };
@@ -536,6 +536,49 @@ async fn full_ban_set_retry_does_not_block_other_changes() -> Result<()> {
     fw.free.store(1, Ordering::Release);
     assert_eq!(timeout(WAIT, client.read(&mut [0])).await??, 0);
     assert_eq!(fw.free.load(Ordering::Acquire), 0, "slot was not reused");
+    app.stop.cancel();
+    timeout(WAIT, daemon).await???;
+    Ok(())
+}
+
+/// A player with this last byte in their address, and their connection to the backend.
+async fn play(addr: SocketAddr, backend: &TcpListener, ip: u8) -> Result<[TcpStream; 2]> {
+    let mut c = from(addr, ip).await?;
+    c.write_all(b"\x0a\0\x01\x04test\0\0\x02\x15\0\x03Bob\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0")
+        .await?;
+    let (mut b, _) = timeout(WAIT, backend.accept()).await??;
+    timeout(WAIT, b.read_exact(&mut [0; 33])).await??;
+    Ok([c, b])
+}
+async fn from(addr: SocketAddr, ip: u8) -> Result<TcpStream> {
+    let socket = TcpSocket::new_v4()?;
+    socket.bind((Ipv4Addr::new(127, 0, 0, ip), 0).into())?;
+    Ok(socket.connect(addr).await?)
+}
+#[tokio::test]
+async fn only_committed_bans_disconnect() -> Result<()> {
+    let (dir, fw, app) = fixture_with::<Crowded>(false).await?;
+    let daemon = tokio::spawn(app.clone().serve());
+    timeout(WAIT, fw.applied.notified()).await?;
+    let backend = TcpListener::bind("127.0.0.1:0").await?;
+    let path = dir.path().join("proxy.toml");
+    let target = backend.local_addr()?.to_string();
+    let config = fs::read_to_string(&path)?.replace("127.0.0.1:25566", &target);
+    fs::write(&path, config)?;
+    app.reload().await?;
+    let addr = app.state.load().config.listen_addr.into();
+    let [mut c1, mut b1] = play(addr, &backend, 1).await?;
+    let [mut c2, mut b2] = play(addr, &backend, 2).await?;
+    fw.free.store(1, Ordering::Release);
+    let mut offenders = [from(addr, 1).await?, from(addr, 2).await?];
+    for c in &mut offenders {
+        c.write_all(&[0]).await?;
+    }
+    timeout(WAIT, fw.refused.notified()).await?;
+    assert_eq!(timeout(WAIT, b1.read(&mut [0])).await??, 0);
+    assert_eq!(timeout(WAIT, c1.read(&mut [0])).await??, 0);
+    c2.write_all(b"live").await?;
+    assert_eq!(timeout(WAIT, b2.read_u32()).await??, 0x6c697665);
     app.stop.cancel();
     timeout(WAIT, daemon).await???;
     Ok(())
