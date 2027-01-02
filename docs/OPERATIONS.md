@@ -1,22 +1,10 @@
-# Operations and security
+# Operations
 
-How to run mc-proxy after the [deployment](DEPLOYMENT.md), what can go wrong, and what it cannot protect against.
-
-* [Admin commands](#admin-commands)
-* [Reload and restart](#reload-and-restart)
-* [Reasons and bans](#reasons-and-bans)
-* [Logs](#logs)
-* [Metrics](#metrics)
-* [Bedrock sessions](#bedrock-sessions)
-* [Blocklist updates](#blocklist-updates)
-* [Troubleshooting](#troubleshooting)
-* [Known limits](#known-limits)
-* [What an attacker can still do](#what-an-attacker-can-still-do)
-* [What has not been tested](#what-has-not-been-tested)
+Everyday commands, logs, troubleshooting, and security limits. For initial setup, see [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Admin commands
 
-Run these in the directory of the Compose file:
+Run from the Compose directory:
 
 ```sh
 docker compose exec mc-proxy mc-proxy status
@@ -25,111 +13,68 @@ docker compose exec mc-proxy mc-proxy unban 192.0.2.40
 docker compose exec mc-proxy mc-proxy reload
 ```
 
-Each prints one line of JSON and exits with an error code if it fails. `"ok":false` comes with an `error`, cut to 150 characters. The log has the full text.
+Each prints one JSON line (`"ok":true` or `"ok":false` with truncated `error`; full text is in the log).
 
-**`status`** shows:
+* `status` returns `active_tcp`, `active_udp`, `active_signaling`, `active_bans`, `external_ranges`, and `dry_run`. Counting tens of thousands of bans can take several seconds.
+* `ban` refuses allowlisted IPs unless `--force` is passed (the allowlist still wins in nftables). Manual bans disconnect active players.
+* `unban` succeeds even if the IP was not banned.
+* Inspect active kernel bans and TTLs: `sudo nft list set inet mc_stealth_proxy banned_v4`.
 
-| Field | Meaning |
-| --- | --- |
-| `active_tcp` | Java connections to a backend, including server list requests |
-| `active_udp` | Bedrock and voice sessions |
-| `active_signaling` | open Bedrock signaling connections |
-| `active_bans` | banned addresses |
-| `external_ranges` | networks from blocklists, after merging overlaps |
-| `dry_run` | `true` if nothing is enforced |
-
-It lists all bans to count them. With tens of thousands of bans on a slow host that takes several seconds.
-
-**`ban`** takes an address and seconds. It refuses an allowlisted address unless you add `--force`, and even then the allowlist wins. A manual ban also cuts off a player in game. **`unban`** succeeds if the address was not banned.
-
-To see who is banned, and for how long, ask the kernel on the host:
-
-```sh
-sudo nft list set inet mc_stealth_proxy banned_v4
-```
-
-Anyone who can write to the admin socket controls the proxy. It has mode 600 in a directory that only root can open. Keep it so. The protocol is one line of JSON in each direction, of up to 1,024 bytes, for example `{"cmd":"status"}`.
+Anyone who can write to `admin_socket` (mode `600` in root-owned `run/`) controls the proxy. Protocol: NDJSON up to 1,024 bytes per line.
 
 ## Reload and restart
 
-`mc-proxy reload` or the signal `SIGHUP` loads the config, the GeoIP databases and the blocklists. Everything is checked first. If something is wrong, the command reports it, and the proxy continues with the old settings.
+`mc-proxy reload` (or `SIGHUP`) validates the new config, GeoIP DBs, and blocklists before swapping. On error, the old config stays active.
 
 | | Reload | Restart |
 | --- | --- | --- |
-| Java players | stay | are disconnected |
-| Bedrock players | stay, unless their UDP route changed. Then they [resume](#bedrock-sessions) | usually resume after a few seconds |
-| Voice chat | stays, unless its route changed | starts again after the player joins |
-| Bans | stay, unless `dry_run` changed | **are cleared** |
-| Counters in the metrics | stay | start at zero |
-| Downloaded blocklists | are used until due | are used until due |
+| Java players | stay | disconnect |
+| Bedrock players | stay (unless route changed) | usually resume |
+| Voice chat | stays (unless route changed) | restarts on rejoin |
+| Bans | stay (unless `dry_run` changed) | **cleared** |
+| Metric counters | stay | reset to 0 |
+| Feed cache | reused until due | reused until due |
 
-**These changes need a restart** (`docker compose restart mc-proxy`). A reload refuses them with `listener changes require restart`:
+**Require restart** (`listener changes require restart`): changing `listen_addr`, `admin_socket`, `metrics_addr`, any signaling/UDP `listen_addr`, or adding/removing/reordering signaling or UDP routes.
 
-* `listen_addr`, `admin_socket` or `metrics_addr`
-* the `listen_addr` of a signaling or UDP route
-* adding, removing or reordering such routes
-
-**Good to know:**
-
-* While a changed allowlist is being applied, both the old and the new one protect against automatic bans. Together with a very large blocklist, banned addresses can get through for a moment, about 70 milliseconds in a test.
-* If leaving dry-run mode fails, for example because nftables is not available, the proxy stays in dry-run mode and reports the error.
-* On `SIGTERM` or `SIGINT`, which `docker compose stop` sends, the proxy removes its socket and firewall table and exits with status 0. This also works while it is still starting. After a crash, the next start replaces the old table.
+On `SIGTERM`/`SIGINT`, mc-proxy removes its socket and `inet mc_stealth_proxy` table. After a crash, the next startup replaces any leftover table.
 
 ## Reasons and bans
 
-A violation is logged as `TCP denied` with a `reason`, which the metrics count as well. The ban applies to all ports of the proxy and to everyone behind that address, but not to other ports of the host such as SSH. Packets of a player already in game from there are dropped too.
-
-Allowlisted addresses are never banned, and in dry-run mode nobody is. Then the connection just closes.
+Violations log `TCP denied` with a `reason`. Bans apply to all proxy ports for that IPv4 (never SSH or other host ports) and drop packets from active connections too. Allowlisted IPs and `dry_run = true` never ban.
 
 | Reason | Cause | Ban |
 | --- | --- | --- |
-| `malformed` | No valid Minecraft packet. Also a connection that closes before its first two packets are complete, such as a port check | 30 minutes |
-| `hostname` | The name is not in `routes`, or the player used the IP address | 30 minutes |
-| `version` | Outside `allowed_protocol_range` | 30 minutes |
-| `username` | Not 3 to 16 letters, digits or underscores | 30 minutes |
-| `legacy` | Server list ping of Minecraft 1.6 or older | 30 minutes, or none with `drop_legacy_ping = false` |
-| `legacy_fallback` | The same ping from a player whose server list request got no answer, see below | none |
-| `oversize` | First or second packet too long | 15 minutes |
-| `login_rate` | Too many logins from the address | 15 minutes |
-| `status_rate` | Too many server list requests from the address | 10 minutes |
-| `post_timeout` | No second packet in time | 10 minutes |
-| `concurrent` | Too many unfinished connections at once | 10 minutes from the fourth in a row, before that none. One is forgiven every 10 seconds |
-| `handshake_timeout` | First packet incomplete in time | 5 minutes |
-| `geo` | Country or network filter | `ban_ttl_secs`, 1 hour by default |
-| `name_rate` | Too many logins with one username | none |
-| `signaling_request` | Anything but a Bedrock join request on the signaling port | 30 minutes |
-| `signaling_size` | Request head over 8 KiB | 15 minutes |
-| `signaling_timeout` | Request head incomplete in time | 5 minutes |
-| `signaling_rate`, `signaling_limit` | Too many requests or connections | none |
-| `signaling_http` | A request with faulty or ambiguous HTTP | none |
-| `signaling_idle`, `signaling_closed` | Nothing sent, or closed early | none |
+| `malformed` | Invalid packet or closed before handshake completed (includes TCP port checks) | 30 min |
+| `hostname` | Hostname not in `routes`, or connected by raw IP | 30 min |
+| `version` | Outside `allowed_protocol_range` | 30 min |
+| `username` | Not 3–16 ASCII letters, digits, or `_` | 30 min |
+| `legacy` | 1.6 status ping (`FE`, `FE 01`, `FE 01 FA`) | 30 min (`none` if `drop_legacy_ping = false`) |
+| `legacy_fallback` | 1.6 ping after an unanswered status request | none |
+| `oversize` | Handshake or login packet too large | 15 min |
+| `login_rate` | Too many logins from IP | 15 min |
+| `status_rate` | Too many status pings from IP | 10 min |
+| `post_timeout` | Second packet timed out | 10 min |
+| `concurrent` | Too many unfinished handshakes | 10 min on 4th consecutive |
+| `handshake_timeout` | First packet timed out | 5 min |
+| `geo` | Country or ASN filter | `ban_ttl_secs` (default 1 h) |
+| `name_rate` | Too many logins for one username | none |
+| `signaling_request` | Non-join HTTP request on signaling port | 30 min |
+| `signaling_size` | Signaling headers > 8 KiB | 15 min |
+| `signaling_timeout` | Partial signaling headers at timeout | 5 min |
+| `signaling_rate`, `signaling_limit` | Too many signaling requests/connections | none |
+| `signaling_http` | Faulty or ambiguous HTTP framing | none |
+| `signaling_idle`, `signaling_closed` | Nothing sent or closed early | none |
 
-**When the backend is down**, the Java client gets no answer to its server list request, and then tries the ping of Minecraft 1.6. The proxy does not ban that. Each valid request without a complete answer excuses one such ping from the same address within 45 seconds, and so does each connection that the proxy closed for lack of room. Without such a request before it, the old ping is banned as always.
+When a Java backend is down, newer clients fall back to a 1.6 legacy ping after getting no status reply; mc-proxy excuses one fallback ping per unanswered request for 45 seconds. UDP and raw SYN packets never trigger bans.
 
-UDP packets and plain SYN packets never lead to a ban, because their source can be forged.
+**Metrics-only reasons:** `global` (global conn cap), `signaling_tls` (normal HTTPS probe), `signaling_ufrag` (unreadable ICE names), `signaling_grant` (UDP check without grant), `stun`/`raknet` (invalid first UDP packet), `udp_policy` (no active Java TCP or geo-blocked), `udp_limit` (session cap hit), `udp_moved` (old path or second local address), `udp_size`/`udp_receive` (>2,048 B or recv error), `ban_wait_expired`.
 
-Further reasons appear only in the metrics:
-
-| Reason | Meaning |
-| --- | --- |
-| `global` | Dropped by `global_conn_per_sec` or a limit on all connections |
-| `signaling_tls` | HTTPS attempts on the signaling port. Normal, since clients try it first |
-| `signaling_ufrag` | Joins whose connection names could not be read, see [troubleshooting](#troubleshooting) |
-| `signaling_grant` | UDP checks without a known join |
-| `stun`, `raknet` | First UDP packets of the wrong kind |
-| `udp_policy` | UDP from an address without a Java login, or stopped by a filter |
-| `udp_limit` | No session left for the address, in the whole table, or for resuming |
-| `udp_moved` | Packets from an address that the player has left, or to a second local address of the proxy. A few are normal |
-| `udp_size`, `udp_receive` | Packets over 2,048 bytes, and packets that could not be received |
-| `ban_wait_expired` | A connection closed before its ban was in place |
-
-**How a ban takes effect.** The proxy puts the address into the kernel first and then closes the connection, and the kernel holds back the closing packets. This takes a few milliseconds. Until then the address can open more connections, up to `syn_burst`, and each is checked as well. If a ban fails, the proxy logs it and closes the connection normally.
-
-There is room for 65,536 bans. When it is full, a new ban waits up to about 1.5 seconds for an expired one to leave, and then fails. Automatic bans go through a queue of 1,024.
+The kernel ban set holds 65,536 entries (new bans wait ~1.5 s if full; auto-ban queue holds 1,024). While a ban is inserted (a few ms), the IP can open up to `syn_burst` connections.
 
 ## Logs
 
-The proxy writes JSON to standard output, with times in UTC:
+JSON to stdout (UTC):
 
 ```sh
 docker compose logs -f mc-proxy
@@ -138,167 +83,128 @@ docker compose logs mc-proxy | grep 'TCP denied'
 
 | Message | Meaning |
 | --- | --- |
-| `listening` | The proxy has started. |
-| `TCP denied` | A violation, with `ip` and `reason`. |
-| `automatic bans committed` | Bans are in the kernel, with their `count`. |
-| `backend unreachable` | A Java or signaling backend did not accept a connection, with its `target` and the `error`. See below. |
-| `no local port for backend` | The proxy host had no local port for a connection to this `target`, so the backend was not even tried. See below. |
-| `ban added` | A manual ban. |
-| `ban failed before disconnect`, `automatic bans rejected`, `automatic ban batch failed` | Bans could not be set. Check whether the set is full and whether `nft` works. |
-| `configuration reloaded`, `reload failed` | The result of a reload. A failed `reload` command logs `admin request failed` instead. |
-| `blocklist downloaded`, `blocklist download failed` | A download, with the size of the list or the error and the next attempt. |
-| `blocklists stay as they are` | The new lists are too long together, see [blocklist updates](#blocklist-updates). |
+| `listening` | Started |
+| `TCP denied` | Violation (`ip`, `reason`) |
+| `automatic bans committed` | Kernel bans inserted (`count`) |
+| `backend unreachable` | TCP connect failed (`target`, `error`, rate-limited 1/min/target) |
+| `no local port for backend` | Ephemeral port exhaustion (`target`, rate-limited 1/min/target) |
+| `ban added` | Manual ban |
+| `ban failed before disconnect` / `automatic bans rejected` / `automatic ban batch failed` | Kernel ban failed—check set capacity and `nft` |
+| `configuration reloaded` / `reload failed` | Reload result |
+| `blocklist downloaded` / `blocklist download failed` | Feed fetch result |
+| `blocklists stay as they are` | Combined feeds exceeded limits |
 
-`backend unreachable` and `no local port for backend` each appear with the first failed connection and then at most once a minute for each `target`, as long as players keep trying. `unlogged` counts the failures of that kind since the previous entry. No entry means that nobody tried, or that the backend accepts connections. The proxy does not check backends by itself, and it cannot tell whether a UDP backend is there.
-
-To see why single connections closed, set [`RUST_LOG`](CONFIGURATION.md#command-line-and-environment) to `info,mc_proxy=debug` and look for `TCP closed`.
-
-The Compose file sets no limit for the size of the log. On a busy address, configure [log rotation](https://docs.docker.com/engine/logging/configure/) in Docker.
+Set `RUST_LOG=info,mc_proxy=debug` for per-connection `TCP closed` details. Configure Docker [log rotation](https://docs.docker.com/engine/logging/configure/) on busy servers.
 
 ## Metrics
 
-With `metrics_addr` set, Prometheus can read `http://127.0.0.1:9090/metrics` on the proxy host:
+If `metrics_addr` is set, Prometheus scrapes `http://127.0.0.1:9090/metrics`:
 
-| Metric | Meaning |
-| --- | --- |
-| `mc_proxy_active_tcp`, `mc_proxy_active_udp`, `mc_proxy_active_signaling` | as in `status` |
-| `mc_proxy_active_bans` | banned addresses |
-| `mc_proxy_external_ranges` | networks from blocklists |
-| `mc_proxy_signaling_grants` | Bedrock joins that may open a session |
-| `mc_proxy_drops_total{reason="..."}` | violations and drops by [reason](#reasons-and-bans). A reason appears once it has happened |
+* `mc_proxy_active_tcp`, `mc_proxy_active_udp`, `mc_proxy_active_signaling`
+* `mc_proxy_active_bans`, `mc_proxy_external_ranges`, `mc_proxy_signaling_grants`
+* `mc_proxy_drops_total{reason="..."}` (excludes kernel-dropped ban/feed/rate-limit packets)
 
-Packets that the kernel drops because of a ban, a blocklist or a rate limit are not counted. Like `status`, each request lists all bans. This may take up to 30 seconds, so raise `scrape_timeout` if requests time out.
-
-The image has a health check that runs `status`. Docker then shows the container as `healthy` or `unhealthy`, but does not restart it by itself.
+Listing bans can take up to 30 s; raise `scrape_timeout` if scrapes time out. The Docker image healthcheck runs `mc-proxy status`.
 
 ## Bedrock sessions
 
-**When a player's address changes**, for example from Wi-Fi to mobile data, the game continues after a pause of some seconds. In tests it took 3 to 18. Geyser itself would end it after about 23. The proxy moves the session once the old address is silent and the player has proven to be at the new one. Geyser and its logs keep showing the old address. The player has to join again if:
-
-* the proxy has restarted since they joined, or the UDP route changed after they moved
-* the route has no `require_signaling`
-* the address they joined from has no session left (`udp_limit`)
-
-**After a restart of the proxy**, it no longer knows the joins. For `signaling_resume_secs` it lets players in game try to continue, and keeps those whose connection Geyser confirms within a second. These sessions count against no address. Together they can use a quarter of `max_udp_sessions`, which is 1,024 by default, and two for each join. Each keeps its place until the player leaves. A reload that changes the UDP route, or gives the name in `require_signaling` to another listener, has the same effect.
-
-**After a reload**, lower limits apply to remembered joins at once, and to open sessions as they end. A lower `signaling_resume_secs` also shortens a window that is open. A higher one applies from the next restart or route change.
-
-**A session ends** once Geyser has sent nothing for `udp_session_timeout_secs`, whatever the client sends. A player who did not leave cleanly and joins again from the same address and port may have to wait up to 30 seconds, until Geyser drops the old connection. In rare cases the new game then uses the session of the old join. It works, but the player has to join again after a change of address.
+* **Roaming:** When a player's IP/port changes, mc-proxy moves the session after the old path goes silent and the new path answers a backend STUN check (3–18 s pause). Geyser keeps showing the original IP. Players must rejoin if the proxy restarted, the route changed after moving, `require_signaling` is off, or `udp_limit` is hit.
+* **Restart resume:** For `signaling_resume_secs` after a restart or UDP route change, active players can resume if Geyser confirms within 1 s (uses up to 25% of `max_udp_sessions`, 2 per join, uncharged to any IP). Lowering `signaling_resume_secs` on reload shortens an open window; raising it waits for the next restart.
+* **Idle end:** A session ends after `udp_session_timeout_secs` with no backend traffic. Rejoining uncleanly from the same IP:port may take up to 30 s until Geyser drops the old flow.
 
 ## Blocklist updates
 
-**Downloads are stored** in `run/mc-proxy.sock.feeds`. A restart or reload uses that copy until it is `refresh_interval_secs` old, and for Spamhaus at least a day.
-
-**If a download fails**, the proxy keeps the last copy, however old, or runs without that list if it has none. Everything else stays active. It tries again after one minute, then two, four and so on, up to four hours but never later than `refresh_interval_secs`. A restart continues this schedule. `mc-proxy reload` tries at once if the last attempt is at least a minute old. Stopping the proxy during a download counts as a failed attempt.
-
-**If a local file cannot be read**, a start or reload fails. A scheduled refresh keeps the previous entries.
-
-**If the lists are too long together**, more than `max_entries` or 10 MiB, the proxy uses none of the new ones and keeps all copies that were in use. A list that was never in use stays out. The log names the size of each. `mc-proxy reload` then fails, also for other changes, until you raise `max_entries`, remove a source or shorten a local file. The downloads are kept for that, unless they have more than 250,000 entries together. Then the longest are not kept, and if you remove another source instead, reloads fail until such a list is next downloaded. The proxy does not start if local files are too long, by themselves or next to the stored copies, or if you set `max_entries` lower than what was in use.
-
-**If the file in `run/` is damaged**, it is ignored with an error. If it cannot be read or written at startup, the proxy waits a minute before it downloads, so that a restart loop does not fetch the list each time.
+* Cached in `run/mc-proxy.sock.feeds` until `refresh_interval_secs` old (at least 1 day for `spamhaus.org`).
+* **Failed download:** keeps last copy (or none), retries with backoff (1 min doubling to 4 h, capped at `refresh_interval_secs`). Reload retries immediately if last attempt was >= 1 min ago.
+* **Unreadable local file:** fails startup/reload; scheduled refresh keeps previous entries.
+* **Over `max_entries` or 10 MiB combined:** keeps all previous copies (all-or-nothing) and fails reloads until you raise `max_entries`, remove a source, or trim a local file.
+* **Corrupt cache file:** ignored with an error; if unreadable/unwritable at startup, waits 1 min before fetching.
 
 ## Troubleshooting
 
-Look at the log first. `TCP denied` with the address of the player explains most problems. To let a banned player in again, fix the cause and run `unban`. Restarting also clears all bans.
+### Proxy won't start
 
-### The proxy does not start
+Run `docker compose run --rm mc-proxy check` (check the line after `Caused by:`):
 
-Use `docker compose logs mc-proxy`, or `docker compose run --rm mc-proxy check` to [test the config](DEPLOYMENT.md#8-test-the-config) alone. The cause is often on a line of its own, below `Caused by:`. Outside the image, the wording of some errors differs a little.
-
-| Error | Solution |
+| Error | Fix |
 | --- | --- |
-| `admin socket ...: Permission denied` | `run/` must [belong to root](DEPLOYMENT.md#7-create-directories-and-set-permissions). |
-| `admin socket ...: admin socket in use` | Another mc-proxy is running with this socket. |
-| `config ...: Permission denied`, or the same for a database or `blocklist` | Make the file readable: `chmod 644`. |
-| `config ...: line N: ...` | Fix that line. `unknown field` is a typing mistake or an option of another version. |
-| `admin_socket must be a path of at most 107 bytes` | Linux allows no longer path for a socket. Choose a shorter one. |
-| `missing TCP route` | Add a hostname under `routes`. |
-| `require_signaling needs ...` | The name must match exactly one signaling route, and the UDP route needs `validate_stun = true`. |
-| `duplicate TCP bind` or `duplicate UDP bind` | Two listeners in the config use the same port on the same address. `0.0.0.0` covers every address. |
-| `Address in use` | Another program uses one of the ports. Find it with `sudo ss -lntup`. |
-| `Address not available` | A `listen_addr` is not an address of this host. Behind cloud NAT use `0.0.0.0`. |
-| `nft: ... Operation not permitted` | The container lacks `NET_ADMIN`. Use the supplied Compose file. |
+| `admin socket ...: Permission denied` | Make `run/` root-owned, mode `700` |
+| `admin socket in use` | Another mc-proxy is using that socket |
+| `config ... / database / blocklist: Permission denied` | `chmod 644` the file |
+| `line N: ... unknown field` | Fix typo or remove option from another version |
+| `admin_socket must be a path of at most 107 bytes` | Use a shorter socket path |
+| `missing TCP route` | Add at least one `[routes."..."]` |
+| `require_signaling needs ...` | Match one signaling route name and set `validate_stun = true` |
+| `duplicate TCP bind` / `duplicate UDP bind` | Two listeners overlap (`0.0.0.0` covers all IPs) |
+| `Address in use` | Check `sudo ss -lntup` and stop the conflicting process |
+| `Address not available` | Bind `0.0.0.0` (especially behind cloud NAT) |
+| `nft: ... Operation not permitted` | Container lacks `NET_ADMIN`—use supplied `docker-compose.yml` |
 
-### A Java player cannot join
+### Java player can't join
 
-| Symptom | Likely cause |
+| Symptom | Fix |
 | --- | --- |
-| Times out, `TCP denied` in the log | Banned. See the [reason](#reasons-and-bans). `hostname` means that they used the IP address or a name that is not in `routes`. |
-| Times out, nothing in the log | The port is closed in a firewall, DNS points elsewhere or has an `AAAA` record, or a blocklist contains the address. An earlier ban also looks like this. |
-| Disconnects at once or after 2 seconds, `backend unreachable` in the log | The backend is down, or the tunnel is. From the proxy host, try `nc -vz 10.10.0.2 25566`. |
-| The same, but with `no local port for backend` in the log | Usually, too many short connections have used up the local ports of the proxy host for this backend. The backend and the tunnel are not the cause. Set `net.ipv4.tcp_tw_reuse = 1` on the proxy host or lower [`global_conn_per_sec`](CONFIGURATION.md#limits). `ss -tan state time-wait dst 10.10.0.2 \| wc -l` shows how many ports are still held, of 28,232 by default. If there are few, check that the host has an address on its route to the backend. |
-| Disconnects at once, and the backend log shows errors about the connection | `proxy_protocol` does not [match the backend](DEPLOYMENT.md#java). |
-| Players are banned as `legacy` | Something on their network uses a client or status tool for Minecraft 1.6. If an outage of the backend causes it although the proxy [expects the old ping](#reasons-and-bans) then, their address may change between connections. Set `drop_legacy_ping = false`. |
-| Everyone has the same address | Something in front of the proxy hides the real ones. The proxy must see players directly. |
-| The server sees `10.10.0.1` for everyone | The PROXY protocol is off. Vanilla cannot use it. Forge and NeoForge need a mod that accepts PROXY protocol v2, see [Java](DEPLOYMENT.md#java). |
+| Times out, `TCP denied` in log | Unban after fixing the [reason](#reasons-and-bans) (`hostname` = used IP or unlisted domain) |
+| Times out, nothing in log | Check firewall, DNS `A` (no `AAAA`), blocklists, or an earlier ban |
+| Disconnects quickly, `backend unreachable` | Test `nc -vz 10.10.0.2 25566`; check backend & WireGuard |
+| Disconnects quickly, `no local port for backend` | Check `ss -tan state time-wait dst 10.10.0.2 \| wc -l`; enable `tcp_tw_reuse = 1` or lower `global_conn_per_sec` |
+| Immediate disconnect, backend protocol error | Match `proxy_protocol` on both sides ([step 4](DEPLOYMENT.md#4-configure-the-java-server)) |
+| Banned as `legacy` | Old client/tool on player's network, or IP changed during backend outage—set `drop_legacy_ping = false` |
+| Server sees `10.10.0.1` for everyone | `proxy_protocol` is off (vanilla lacks support; modded needs a PPv2 mod) |
+| Everyone shares one IP | Remove CDN/LB/proxy in front of mc-proxy |
 
-### A Bedrock player cannot join
+### Bedrock player can't join
 
-Run `curl http://<PROXY_PUBLIC_IP>:19132/v1/join` from outside first.
+First run `curl http://<PROXY_PUBLIC_IP>:19132/v1/join` from outside.
 
-| Symptom | Likely cause |
+| Symptom | Fix |
 | --- | --- |
-| `curl` times out | 19132/TCP is closed, or your address is banned. |
-| `curl` closes without an answer | Geyser is down, too old, or does not list the proxy in `haproxy-protocol-whitelisted-ips`. |
-| `curl` works, joining fails | 19132/UDP is closed, `advertise-addresses` is not the public address, or `webrtc-proxy-protocol-relays` lacks the proxy. |
-| `signaling_grant` goes up with each attempt | The join did not go through this proxy. Do not use `require_signaling` with `nxs` or `hybrid`. |
-| `signaling_ufrag` goes up | The proxy cannot read these joins. Remove `require_signaling` and reload. |
-| `udp_limit` goes up | Too many sessions for the address, see `max_udp_sessions_per_ip`. |
-| Lag while loading chunks with several players on one address | Raise `udp_packets_per_sec` and `udp_burst`. |
-| A trust prompt appears again | Geyser's `nethernet/identity.pem` has changed. |
+| `curl` times out | Open `19132/tcp` or unban your IP |
+| `curl` closes with no reply | Check Geyser is running, updated, and lists `10.10.0.1` in `haproxy-protocol-whitelisted-ips` |
+| `curl` works, join fails | Open `19132/udp`; check `advertise-addresses` and `webrtc-proxy-protocol-relays` |
+| `signaling_grant` increments | Join bypassed this proxy—remove `require_signaling` for `nxs`/`hybrid` |
+| `signaling_ufrag` increments | Proxy cannot parse ICE names—remove `require_signaling` and reload |
+| `udp_limit` increments | Raise `max_udp_sessions_per_ip` |
+| Chunk-loading lag with multiple players on one IP | Raise `udp_packets_per_sec` and `udp_burst` |
+| Repeated trust prompt | `nethernet/identity.pem` changed |
 
-### Voice chat does not connect
+### Voice chat doesn't connect
 
-`udp_policy` goes up if the player is not logged in over Java from the same address. This happens on networks that use different addresses for TCP and UDP. Bedrock players have no Java connection through the proxy, so voice routes do not admit them. Otherwise check 24454/UDP in the firewall, and that the mod uses this port.
+If `udp_policy` increments, the client's UDP IP does not match an active Java login (common with split TCP/UDP NAT; Bedrock players cannot use Java-gated voice routes). Otherwise check `24454/udp` firewall rules and mod port config.
 
-### Others
+### Other
 
-| Symptom | Solution |
+| Symptom | Fix |
 | --- | --- |
-| `status` cannot connect | The proxy is not running, or the command uses the wrong socket. Outside Docker, use `--config` or `--admin-socket`. |
-| A reload fails with `listener changes require restart` | [Restart](#reload-and-restart) instead. |
-| A reload fails because of blocklists | See [blocklist updates](#blocklist-updates). |
-| A server list site shows the server as offline | It is banned. It must use your hostname, and a country filter must let it in. Or add it to `allowlist_cidrs`. The same goes for your own monitor: one that only opens the port and closes it is banned as `malformed`. |
-| You banned yourself | `unban` over SSH, which a ban does not affect. |
+| `status` cannot connect | Proxy stopped or wrong `--config`/`--admin-socket` |
+| Reload says `listener changes require restart` | Run `docker compose restart mc-proxy` |
+| Server list site shows offline | Allowlist its IP, or ensure it uses your hostname and passes GeoIP |
+| You banned yourself | SSH in and run `unban` |
 
 ## Known limits
 
-* **Shared addresses.** A wrong hostname, one outdated client or a login loop can ban a whole household or everyone behind the same mobile network address.
-* **Bans are not permanent.** They end with their time or with a restart. To block a network for good, use a local file under [`external_blocklists`](CONFIGURATION.md#external_blocklists).
-* **IPv4 only**, for players and backends.
-* **The proxy does not verify accounts.** The Java login name is only a claim at this point. Your server decides who may join.
-* **Names of one or two characters**, which some very old accounts have, are banned.
-* **No TLS for Bedrock signaling.** Players see a trust prompt once.
-* **One proxy is one point of failure.** Nobody can join while it is down.
+* **Shared IPs:** One bad client/hostname bans everyone behind the same NAT.
+* **Temporary bans only:** Cleared on expiry or restart. For permanent blocks, use a local file in `external_blocklists`.
+* **IPv4 only.**
+* **No account verification:** Keep `online-mode=true` and whitelist on the backend.
+* **1–2 character usernames** are banned.
+* **No TLS for Bedrock signaling:** Players see a one-time trust prompt.
+* **Single point of failure.**
 
-## What an attacker can still do
+### What an attacker can still do
 
-### Against the whole server
-
-* **See an open port.** The kernel completes a TCP connection before the proxy can check it. So a scanner sees that something listens on the Java port, and then silence.
-* **Ask for your hostname.** Anyone who knows it, for example from DNS records, gets the normal server status and can try to log in.
-* **Find the Bedrock server.** Any `GET /v1/join` gets the server status. Bedrock needs this.
-* **Fill your network link.** The proxy drops packets only after they have arrived.
-* **Crowd out a neighbor behind the same address.** They share bans and limits.
-* **Block new joins with many real addresses.** Connections above 150 per second are dropped, including those of players. Java and Bedrock signaling count separately. 128 addresses can hold all 1,024 signaling connections.
-
-### Against Bedrock
-
-Players in game are mostly safe from these, because their traffic is encrypted. The worst result is a disconnect.
-
-* **Fill the session table with real joins.** With 16 sessions for each address, 256 addresses can hold all 4,096. That blocks new Bedrock and voice sessions. With `validate-bedrock-login: true` in Geyser, each join also needs a valid Xbox sign-in. Without `require_signaling`, about 140 packets per second with forged addresses are enough.
-* **Keep players from resuming after a restart.** About 1,000 forged checks per second keep all trial places in use while the window is open, and players in game may be disconnected. Someone who can join can also hold places for resumed players. New joins still work.
-* **Reuse a join that they can read.** Signaling is plain HTTP. Someone on the network path, or who sees the UDP traffic of the player, can copy the names of a join and use up the sessions of that player's address. This blocks other joins from there and keeps the player from moving to a new address. After a restart, they can use up the two sessions of that join, which may keep its player from resuming. Someone who can read the signaling also gets its password, and can move the game to themselves when the player's address falls silent. They cannot read or play it. It only disconnects the player.
-* **Move a game without the password**, if they can also pass packets to the player and read the answers. This is possible in the same LAN, behind some NAT routers, and on the network path. The proxy cannot detect it. It also only disconnects the player.
-* **Disturb a quick rejoin.** Someone with at least four joins of their own who keeps forging the player's address can hold a new join on the old session. The player can play, but a change of address then ends the game.
-* **Load Geyser with join requests.** The proxy does not verify the signature in a request. One connection can carry 64 KiB of requests.
-* **Send junk into an open session.** After the first packet, the proxy passes on anything from that address and port, up to the kernel rate limit. Geyser discards what it cannot verify.
+* See that Java port `25565/tcp` accepts TCP, query status if they know your hostname, or query Bedrock `GET /v1/join`.
+* Saturate your VPS network link (traffic is dropped only after arrival).
+* Crowd out neighbors behind the same IP or exhaust `global_conn_per_sec` (150/s) / signaling connections (1,024 per route, 128 IPs).
+* **Bedrock:** 256 IPs can fill all 4,096 UDP sessions (with `validate-bedrock-login: true`, each join needs an Xbox sign-in; without `require_signaling`, ~140 forged pps suffice). ~1,000 forged checks/s during the restart resume window can disrupt resuming players. An attacker who can sniff plain HTTP signaling or intercept UDP packets can steal/replay ICE names to exhaust that player's quota or disconnect them by taking over the path when the player goes silent (traffic remains DTLS-encrypted).
 
 ## What has not been tested
 
-* **A real Bedrock client.** All Bedrock tests used Geyser 2.13.0 build 1360 with test clients built from the same libraries. How phones and consoles behave, for example when they fall back from HTTPS to HTTP, is unknown.
-* **ARM64.** The image builds for it, but the binary has never been run.
-* **Velocity and voice chat mods.** Live tests used Paper with Geyser, and these two were tested only with simulated clients and servers.
-* **A real Java client on a modded server.** Real Fabric, Forge and NeoForge servers with a PROXY protocol mod were tested with a scripted offline-mode client, over a Docker network without WireGuard.
-* **RakNet next to NetherNet** (`transport: both`) with real clients.
-* **Kernels other than 6.12.**
+* Retail Bedrock clients (all tests used Geyser 2.13.0 build 1360 with library-based test clients).
+* ARM64 binary at runtime (image builds only).
+* Velocity and voice chat mods with real servers/clients (simulated only).
+* Real Java clients on modded servers (tested with scripted offline-mode client over Docker without WireGuard).
+* RakNet alongside NetherNet (`transport: both`) with real clients.
+* Linux kernels other than 6.12.
+
+Not implemented: edge TLS termination in mc-proxy (so Bedrock signaling is plain HTTP), `nxs` signaling proxying, SNI/IP-gate modes, and native Bedrock Dedicated Server (BDS) support.

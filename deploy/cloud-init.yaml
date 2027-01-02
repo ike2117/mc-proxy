@@ -78,7 +78,7 @@ write_files:
           cat <<'TOML'
       listen_addr = "0.0.0.0:25565"
       admin_socket = "/run/mc-proxy/mc-proxy.sock"
-      dry_run = true # Turn off after testing, see docs/DEPLOYMENT.md, step 11
+      dry_run = true # Turn off after testing (docs/DEPLOYMENT.md, step 10)
       strict_hostname = true
       allowlist_cidrs = ["127.0.0.1/32", "10.10.0.0/24"]
       metrics_addr = "127.0.0.1:9090"
@@ -156,7 +156,7 @@ write_files:
          run: sudo mc-proxy-setup
       3. Set up the backend server: $dir/docs/DEPLOYMENT.md, step 4.
       4. Point an A record for each hostname at this host, join, then turn off
-         dry_run: steps 10 and 11.
+         dry_run: steps 9 and 10.
 
       Also open the same ports in your provider's firewall.
       EOF

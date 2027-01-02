@@ -1,45 +1,38 @@
-# Every option is explained in docs/CONFIGURATION.md.
+# Full option reference: docs/CONFIGURATION.md
 listen_addr = "0.0.0.0:25565"
 admin_socket = "/run/mc-proxy/mc-proxy.sock"
 dry_run = false
 strict_hostname = true
 drop_legacy_ping = true
 allowlist_cidrs = ["127.0.0.1/32", "192.168.0.0/16", "10.10.0.0/24"]
-metrics_addr = "127.0.0.1:9090" # Optional Prometheus endpoint
+metrics_addr = "127.0.0.1:9090" # Optional Prometheus endpoint (loopback only)
 
 [external_blocklists]
-# Set enabled = true to drop the networks on the Spamhaus DROP list, which is free to use:
-# https://www.spamhaus.org/drop/terms/ (c) The Spamhaus Project.
+# true enables Spamhaus DROP (https://www.spamhaus.org/drop/terms/).
 enabled = false
-# Spamhaus asks for at most one download a day. Downloads are kept next to the admin socket,
-# so a restart or reload does not repeat them. If one fails, the proxy runs with the last copy,
-# or without the list if there is none, and tries again after a minute, then less often.
-refresh_interval_secs = 86400
+refresh_interval_secs = 86400 # spamhaus.org is fetched at most once/day
 max_entries = 250000
-# DROP is the default. To use other lists, name every list that you want:
+# Setting sources replaces the default; include Spamhaus DROP to keep it.
 # sources = [
 #   "https://www.spamhaus.org/drop/drop_v4.json",
-#   "/etc/mc-proxy/feeds/local_blocklist.txt", # Your own addresses or CIDRs, one per line. Must exist
+#   "/etc/mc-proxy/feeds/local_blocklist.txt", # one IP/CIDR per line, must exist
 # ]
 
 [geoip]
-# To filter, put the MaxMind database in config/geoip/ and change the mode. A database is
-# only opened while its filter is on.
+# Databases are opened only while their mode is enabled.
 country_db_path = "/etc/mc-proxy/geoip/GeoLite2-Country.mmdb"
 asn_db_path = "/etc/mc-proxy/geoip/GeoLite2-ASN.mmdb"
 ban_ttl_secs = 3600
-# "allowlist" lets in only the countries below. It BANS everyone else, including addresses
-# without a known country, and server list sites that check your server from elsewhere.
+# "allowlist" bans every IP outside `countries` (including unknown IPs and monitors).
 country_mode = "disabled"
 countries = ["US", "CA"]
-asn_mode = "disabled"     # Use "blocklist". "allowlist" would let in ONLY these cloud hosts
-asns = [14061, 16509]     # DigitalOcean and Amazon
+asn_mode = "disabled"     # use "blocklist" to block cloud hosts
+asns = [14061, 16509]     # DigitalOcean, Amazon
 
 [limits]
 syn_per_3s = 10
 syn_burst = 15
-# Per IP over all UDP routes. One NetherNet player sends about 250 packets per second
-# while loading chunks, and players behind one address share this limit.
+# Per IP across all UDP routes (~250/s per NetherNet player loading chunks).
 udp_packets_per_sec = 1000
 udp_burst = 2000
 handshake_timeout_ms = 2500
@@ -51,9 +44,6 @@ global_conn_per_sec = 150
 max_concurrent_handshakes_per_ip = 4
 max_ratelimit_entries = 65536
 max_udp_sessions = 4096
-# A NetherNet join usually comes from a new client port and then opens its own session, and
-# so does each address that a player moves to. A session outlives its use by
-# udp_session_timeout_secs. Leave room for a household that reconnects a few times.
 max_udp_sessions_per_ip = 16
 udp_session_timeout_secs = 30
 status_per_10s = 5
@@ -62,32 +52,23 @@ login_per_60s = 3
 login_burst = 5
 username_login_per_60s = 5
 username_login_burst = 8
-# NetherNet signaling, per IP except for max_signaling_connections. A join or a server
-# list refresh takes several connections because clients try HTTPS first. The rate counts
-# connections and every further request on them.
 signaling_timeout_ms = 3000
 signaling_per_10s = 20
 signaling_burst = 30
 max_signaling_connections = 1024
 max_signaling_per_ip = 8
-# A join answered by Geyser may open UDP sessions for this long. See require_signaling below.
 signaling_grant_ttl_secs = 60
 max_signaling_grants = 4096
 max_signaling_grants_per_ip = 16
-# After a proxy restart, players already in game may resume for this long. 0 disables it.
-# Resumed players do not count against the per-IP limits, but together they can use only a
-# quarter of max_udp_sessions. See "Bedrock sessions" in docs/OPERATIONS.md.
+# Post-restart resume window for Bedrock players (0 disables). See docs/OPERATIONS.md.
 signaling_resume_secs = 30
 
-# proxy_protocol must match the backend. A mismatch breaks every join.
-#   true:  Paper with proxies.proxy-protocol: true, or Velocity with haproxy-protocol = true
-#   true:  also Fabric, Forge or NeoForge with a mod that accepts PROXY protocol v2
-#   false: vanilla, plain Forge and plain NeoForge, which do not accept the header.
-#          These servers see the proxy's IP for every player.
-# allowed_protocol_range = [MIN, MAX] is optional and can be added to default_backend and to
-# each route. The numbers are Java protocol versions, not game versions. Every client outside
-# the range is BANNED, including players who have just updated the game, and everyone who
-# shares their address. So leave it out unless you need it, and raise MAX with the server.
+# proxy_protocol must match the backend or every join fails.
+#   true:  Paper (proxies.proxy-protocol: true), Velocity (haproxy-protocol = true),
+#          or Fabric/Forge/NeoForge with a PPv2 mod.
+#   false: vanilla or plain Forge/NeoForge (sees proxy IP for everyone).
+# Optional per route: allowed_protocol_range = [MIN, MAX] (Java protocol numbers;
+# clients outside are BANNED).
 
 [default_backend] # Optional; used only if strict_hostname = false
 target = "10.10.0.2:25566"
@@ -97,31 +78,29 @@ proxy_protocol = true
 target = "10.10.0.2:25566"
 proxy_protocol = true
 
-[routes."modded.example.com"] # Forge or NeoForge without such a mod
+[routes."modded.example.com"] # Forge or NeoForge without a PPv2 mod
 target = "10.10.0.3:25567"
 proxy_protocol = false
 
-# Bedrock through Geyser over NetherNet needs both routes below: TCP for signaling and
-# UDP for the game. Geyser must list this proxy and advertise its public address, or no
-# Bedrock player can join. See "Bedrock through Geyser" in docs/DEPLOYMENT.md.
+# Bedrock via Geyser NetherNet (see docs/DEPLOYMENT.md, "Bedrock through Geyser").
 
 [[signaling_routes]]
 name = "bedrock-signaling"
 listen_addr = "0.0.0.0:19132"
 target = "10.10.0.2:19132"
-proxy_protocol = true # Geyser: advanced.bedrock.haproxy-protocol-whitelisted-ips
+proxy_protocol = true # Geyser: haproxy-protocol-whitelisted-ips
 
 [[udp_routes]]
 name = "bedrock-nethernet"
 listen_addr = "0.0.0.0:19132"
 target = "10.10.0.2:19132"
-proxy_protocol = true # Geyser: advanced.bedrock.webrtc-proxy-protocol-relays
-proxy_protocol_per_packet = true # Survives a lost first packet and a Geyser restart
+proxy_protocol = true # Geyser: webrtc-proxy-protocol-relays
+proxy_protocol_per_packet = true
 require_active_tcp = false
-validate_stun = true # Only an ICE check may open a session
-require_signaling = "bedrock-signaling" # Only for a join seen on that route. Not for nxs or hybrid
+validate_stun = true
+require_signaling = "bedrock-signaling" # omit for Geyser nxs/hybrid
 
-# Optional UDP route for Voice Chat mods
+# Optional UDP route for voice chat mods (requires active Java login).
 
 [[udp_routes]]
 name = "simple-voice-chat"

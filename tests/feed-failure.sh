@@ -1,6 +1,6 @@
 #!/bin/sh
 # A blocklist that cannot be downloaded must not stop the proxy or its firewall. Runs without
-# network access, and checks the file permissions that README.md asks for.
+# network access, and checks the file permissions that docs/DEPLOYMENT.md asks for.
 # An optional second argument is a saved Spamhaus DROP list to use as the stored copy.
 set -eu
 image=${1:-mc-proxy:test}
