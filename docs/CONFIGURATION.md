@@ -10,6 +10,7 @@ This is the reference for every option, command and environment variable. To set
 * [`geoip`](#geoip)
 * [`external_blocklists`](#external_blocklists)
 * [Command line and environment](#command-line-and-environment)
+* [Backend with WireGuard Minecraft and Proxy Protocol Support](#backend-with-wireguard-minecraft-and-proxy-protocol-support)
 
 ## How the config works
 
@@ -298,3 +299,60 @@ The other commands talk to a running proxy:
 | `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` | The usual variables for an outgoing proxy. They apply only to blocklist downloads. |
 
 Set variables under `environment` in the Compose file, and run `docker compose up -d` to apply them. This restarts the proxy.
+
+## Backend with WireGuard Minecraft and Proxy Protocol Support
+
+Two mods can do the backend's part without root, for example on Pterodactyl:
+
+* [WireGuard Minecraft](https://github.com/ike2117/wireguard-minecraft) opens the tunnel from inside the server. It replaces `wg-quick` on the backend.
+* [Proxy Protocol Support](https://modrinth.com/mod/proxy-protocol-support) gives a Fabric, Forge or NeoForge server the real player addresses. Paper and Velocity have this built in and do not need it.
+
+The proxy host is set up as usual. Java has been tried with both mods. Bedrock and voice chat have not.
+
+### Addresses
+
+| Where | Setting | Value |
+| --- | --- | --- |
+| `wireproxy.conf`, `[Interface]` | `Address` | `10.10.0.2/32` |
+| `wireproxy.conf`, `[Peer]` | `PublicKey` | the proxy host's key, from `/etc/wireguard/wg0.pub` |
+| `wireproxy.conf`, `[Peer]` | `Endpoint` | `<PROXY_PUBLIC_IP>:51820` |
+| `wireproxy.conf`, `[Peer]` | `AllowedIPs` | `10.10.0.1/32` |
+| Proxy host, `/etc/wireguard/wg0.conf` | `PublicKey` of the peer | the mod's key, from `wireguard.pub` next to `wireproxy.conf` |
+| `config/proxy_protocol_support.json` | `enableProxyProtocol` | `true` |
+| `config/proxy_protocol_support.json` | `proxyServerIPs` | `["127.0.0.1"]` |
+
+The tunnel hands every connection to the server from `127.0.0.1`. So wherever the backend asks for the address of the proxy, enter **`127.0.0.1`**, not `10.10.0.1` and not the public address. This also applies to Paper, Velocity and Geyser. In mc-proxy, `target` keeps the tunnel address `10.10.0.2`.
+
+Trusting `127.0.0.1` is only safe if nothing else can connect from there. On a shared host, other local users could send a forged player address.
+
+### Ports
+
+Each mc-proxy `target` port must equal the `ListenPort` of a tunnel section, and `Target` must be the port the service really listens on:
+
+| Service | Players connect to | mc-proxy `target` | Tunnel section | `ListenPort` | `Target` |
+| --- | --- | --- | --- | --- | --- |
+| Java | 25565/TCP | `10.10.0.2:25566` | `[TCPServerTunnel]` | `25566` | `127.0.0.1:25565` |
+| Bedrock signaling | 19132/TCP | `10.10.0.2:19132` | `[TCPServerTunnel]` | `19132` | `127.0.0.1:19132` |
+| Bedrock game | 19132/UDP | `10.10.0.2:19132` | `[UDPServerTunnel]` | `19132` | `127.0.0.1:19132` |
+| Voice chat | 24454/UDP | `10.10.0.2:24454` | `[UDPServerTunnel]` | `24454` | `127.0.0.1:24454` |
+
+The Java `ListenPort` can be any port, as long as both sides agree. With `ListenPort = 8100`, set `target = "10.10.0.2:8100"`. `Target` is `server-port` from `server.properties`. These tunnel ports need no firewall rule, because they exist only inside the tunnel.
+
+A Java server on port 25565 then has this in `wireproxy.conf`, below `[Interface]` and `[Peer]`:
+
+```ini
+[TCPServerTunnel]
+ListenPort = 25566
+Target = 127.0.0.1:25565
+```
+
+and this on the proxy:
+
+```toml
+[routes."mc.example.com"]
+target = "10.10.0.2:25566"
+proxy_protocol = true
+```
+
+If the server list gets no answer, set `proxy_protocol = false` and reload. If it answers now, the server is not accepting the header: check the Proxy Protocol Support settings, then turn it back on.
+

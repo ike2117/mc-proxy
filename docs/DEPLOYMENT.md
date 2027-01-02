@@ -105,6 +105,8 @@ The templates set an MTU of 1420. The backend opens the tunnel and keeps it open
 
 ## 4. Set up the backend
 
+If the backend has no root, see [the notes for WireGuard Minecraft](CONFIGURATION.md#backend-with-wireguard-minecraft-and-proxy-protocol-support). The trusted address is then `127.0.0.1`, not `10.10.0.1`.
+
 ### Java
 
 Give the server a port that differs from the public one if both run on the same host. The examples use 25566 (`server-port` in `server.properties`).
