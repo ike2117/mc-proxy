@@ -1,42 +1,251 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="420" height="452" viewBox="0 0 420 452" role="img" aria-label="Players reach mc-proxy on the VPS over TCP 25565, TCP/UDP 19132 and UDP 24454. Other traffic is dropped. mc-proxy forwards to the home server over WireGuard.">
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="542" viewBox="0 0 400 542" role="img" aria-labelledby="t d">
+<title id="t">mc-proxy network diagram</title>
+<desc id="d">Players reach mc-proxy with nftables on a Linux VPS via TCP 25565 (Java), TCP/UDP 19132 (Bedrock), and UDP 24454 (voice chat). Scanners and anything else are dropped by nftables. mc-proxy forwards traffic over a WireGuard tunnel (10.10.0.1 to 10.10.0.2), opened by the home server, to the home Minecraft server running Paper, Geyser, modded, or voice. No port forwarding is needed at home.</desc>
 <style>
-text{font:13px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#e6edf3;text-anchor:middle}
-.t{font-size:15px;font-weight:600}.s{fill:#9198a1}.r{fill:#ff7b72}
-rect.box{fill:#161b22;stroke:#3d444d}
-path{fill:none;stroke-width:2}
+  text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace; }
+  .tc { text-anchor: middle; }
+  .tr { text-anchor: end; }
+  .tl { text-anchor: start; }
+
+  /* Dark theme (default) */
+  .canvas { fill: #0d1117; stroke: #30363d; }
+  .dot { fill: #21262d; }
+  .zone-lbl { fill: #8b949e; font-size: 9.5px; font-weight: 600; letter-spacing: 0.9px; }
+  .t-main { fill: #e6edf3; }
+  .t-muted { fill: #9198a1; }
+  .sep-g { stroke: #234d2f; }
+  .sep-r { stroke: #5a262b; }
+
+  .card-g { fill: #0f2218; stroke: #2ea043; }
+  .acc-g { fill: #3fb950; }
+  .str-g { stroke: #3fb950; }
+  .pill-g { fill: #152e20; stroke: #238636; }
+  .pill-gt { fill: #7ee787; }
+
+  .card-r { fill: #241418; stroke: #9e3d3d; }
+  .acc-r { fill: #ff7b72; }
+  .str-r { stroke: #f85149; }
+  .drop-bg { fill: #3d171c; stroke: #f85149; }
+
+  .vps-box { fill: #111824; stroke: #38465a; }
+  .vps-badge { fill: #182233; stroke: #38465a; }
+  .fw-bar { fill: #1a2230; stroke: #4b5b70; }
+  .fw-str { stroke: #c9d1d9; }
+  .proxy-box { fill: #12243d; stroke: #388bfd; }
+  .acc-b { fill: #58a6ff; }
+  .str-b { stroke: #58a6ff; }
+  .wg-pipe { fill: #102038; stroke: #2c5c9e; }
+  .wg-lock { fill: #12243d; stroke: #388bfd; }
+  .pill-b { fill: #0d1d31; stroke: #1f6feb; }
+  .pill-bt { fill: #79c0ff; }
+  .str-up { stroke: #6e7681; }
+  .t-up { fill: #9198a1; }
+
+  .home-box { fill: #161b22; stroke: #3d444d; }
+  .chip { fill: #21262d; stroke: #3d444d; }
+  .chip-t { fill: #d1d7e0; }
+  .badge-ok { fill: #12261e; stroke: #2ea043; }
+  .badge-okt { fill: #56d364; }
+  .str-ok { stroke: #56d364; }
+  .halo { fill: #0d1117; }
+
+  /* Light theme */
+  @media (prefers-color-scheme: light) {
+    .canvas { fill: #ffffff; stroke: #d0d7de; }
+    .dot { fill: #eaeef2; }
+    .zone-lbl { fill: #57606a; }
+    .t-main { fill: #1f2328; }
+    .t-muted { fill: #57606a; }
+    .sep-g { stroke: #bfe5c8; }
+    .sep-r { stroke: #f0c2c1; }
+
+    .card-g { fill: #eefbf2; stroke: #2da44e; }
+    .acc-g { fill: #1a7f37; }
+    .str-g { stroke: #1a7f37; }
+    .pill-g { fill: #ffffff; stroke: #6bc480; }
+    .pill-gt { fill: #116329; }
+
+    .card-r { fill: #fff5f5; stroke: #d68585; }
+    .acc-r { fill: #cf222e; }
+    .str-r { stroke: #cf222e; }
+    .drop-bg { fill: #ffebe9; stroke: #cf222e; }
+
+    .vps-box { fill: #f4f8ff; stroke: #9bb8de; }
+    .vps-badge { fill: #e6f0fc; stroke: #9bb8de; }
+    .fw-bar { fill: #eaeef2; stroke: #9ca7b4; }
+    .fw-str { stroke: #24292f; }
+    .proxy-box { fill: #ddf4ff; stroke: #0969da; }
+    .acc-b { fill: #0969da; }
+    .str-b { stroke: #0969da; }
+    .wg-pipe { fill: #eaf4ff; stroke: #6ca6e8; }
+    .wg-lock { fill: #ddf4ff; stroke: #0969da; }
+    .pill-b { fill: #ffffff; stroke: #6ca6e8; }
+    .pill-bt { fill: #0550ae; }
+    .str-up { stroke: #6e7781; }
+    .t-up { fill: #57606a; }
+
+    .home-box { fill: #f6f8fa; stroke: #c5ccd4; }
+    .chip { fill: #ffffff; stroke: #c5ccd4; }
+    .chip-t { fill: #24292f; }
+    .badge-ok { fill: #dafbe1; stroke: #2da44e; }
+    .badge-okt { fill: #116329; }
+    .str-ok { stroke: #1a7f37; }
+    .halo { fill: #ffffff; }
+  }
 </style>
-<rect width="420" height="452" rx="10" fill="#0d1117"/>
 
-<rect class="box" x="20" y="20" width="230" height="46" rx="8"/>
-<text class="t" x="135" y="48">Players</text>
-<rect class="box" x="290" y="20" width="110" height="46" rx="8"/>
-<text class="t" x="345" y="48">Scanners</text>
+<defs>
+  <pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse">
+    <circle class="dot" cx="9" cy="9" r="1"/>
+  </pattern>
+</defs>
 
-<path stroke="#3fb950" d="M135 66V176"/>
-<path stroke="#3fb950" d="M129 168l6 9 6-9"/>
-<rect x="45" y="86" width="180" height="68" rx="6" fill="#0d1117" stroke="#3d444d"/>
-<text x="135" y="105">TCP 25565 · Java</text>
-<text x="135" y="125">TCP/UDP 19132 · Bedrock</text>
-<text x="135" y="145">UDP 24454 · Voice chat</text>
+<!-- Outer card -->
+<rect class="canvas" x="0.75" y="0.75" width="398.5" height="540.5" rx="14" stroke-width="1.5"/>
+<rect x="2" y="2" width="396" height="538" rx="13" fill="url(#dots)"/>
 
-<path stroke="#ff7b72" stroke-dasharray="5 5" d="M345 66V148"/>
-<path stroke="#ff7b72" d="M337 152l16 16M353 152l-16 16"/>
-<text class="r" x="345" y="188">anything else</text>
-<text class="r" x="345" y="206">dropped</text>
+<!-- Zone label: Public Internet -->
+<rect class="halo" x="14" y="14" width="108" height="14" rx="3"/>
+<text class="zone-lbl tl" x="18" y="24.5">PUBLIC INTERNET</text>
 
-<rect class="box" x="20" y="178" width="230" height="74" rx="8" style="stroke:#58a6ff"/>
-<text class="s" x="135" y="198">Linux VPS</text>
-<text class="t" x="135" y="222">mc-proxy</text>
-<text class="s" x="135" y="241">+ nftables</text>
+<!-- WireGuard Tunnel Pipe (drawn before VPS & Home so ends tuck cleanly beneath card borders) -->
+<rect class="wg-pipe" x="180" y="330" width="40" height="114" stroke-width="1.2"/>
 
-<path stroke="#58a6ff" d="M135 252V352"/>
-<path stroke="#58a6ff" d="M129 344l6 9 6-9"/>
-<rect x="45" y="278" width="180" height="48" rx="6" fill="#0d1117" stroke="#3d444d"/>
-<text x="135" y="298">WireGuard tunnel</text>
-<text class="s" x="135" y="316">10.10.0.1 → 10.10.0.2</text>
+<!-- Players card -->
+<rect class="card-g" x="16" y="34" width="240" height="124" rx="11" stroke-width="1.5"/>
+<g transform="translate(0, 0.5)" fill="none" class="str-g" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="34.5" cy="49.5" r="3"/>
+  <path d="M29 58c0-2.6 2.5-4.3 5.5-4.3s5.5 1.7 5.5 4.3"/>
+  <circle cx="42" cy="50.5" r="2.2"/>
+  <path d="M41.8 54.4c1.9.3 3.4 1.5 3.6 3.4"/>
+</g>
+<text class="acc-g tl" x="52" y="57.5" font-size="14.5" font-weight="700">Players</text>
+<line class="sep-g" x1="28" y1="67" x2="244" y2="67" stroke-width="1"/>
 
-<rect class="box" x="20" y="354" width="230" height="74" rx="8"/>
-<text class="s" x="135" y="374">Your home</text>
-<text class="t" x="135" y="398">Minecraft server</text>
-<text class="s" x="135" y="417">Paper · Geyser · modded · voice</text>
+<text class="t-main tl" x="28" y="88.5" font-size="12.5" font-weight="500">Java</text>
+<rect class="pill-g" x="132" y="74.5" width="112" height="20" rx="5.5" stroke-width="1"/>
+<text class="mono pill-gt tc" x="188" y="88.3" font-size="10.5" font-weight="600">TCP 25565</text>
+
+<text class="t-main tl" x="28" y="115.5" font-size="12.5" font-weight="500">Bedrock</text>
+<rect class="pill-g" x="132" y="101.5" width="112" height="20" rx="5.5" stroke-width="1"/>
+<text class="mono pill-gt tc" x="188" y="115.3" font-size="10.5" font-weight="600">TCP/UDP 19132</text>
+
+<text class="t-main tl" x="28" y="142.5" font-size="12.5" font-weight="500">Voice chat</text>
+<rect class="pill-g" x="132" y="128.5" width="112" height="20" rx="5.5" stroke-width="1"/>
+<text class="mono pill-gt tc" x="188" y="142.3" font-size="10.5" font-weight="600">UDP 24454</text>
+
+<!-- Scanners card -->
+<rect class="card-r" x="268" y="34" width="116" height="124" rx="11" stroke-width="1.5"/>
+<g transform="translate(0, 0.5)" fill="none" class="str-r" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="288" cy="52" r="5.6"/>
+  <path d="M284.2 55.8l7.6-7.6"/>
+</g>
+<text class="acc-r tl" x="299" y="57.2" font-size="13.5" font-weight="700">Scanners</text>
+<line class="sep-r" x1="280" y1="67" x2="372" y2="67" stroke-width="1"/>
+<text class="t-muted tc" x="326" y="96" font-size="11.5">port probes</text>
+<text class="t-muted tc" x="326" y="114" font-size="11.5">&amp; anything</text>
+<text class="t-muted tc" x="326" y="132" font-size="11.5">else</text>
+
+<!-- Linux VPS container -->
+<rect class="vps-box" x="16" y="198" width="368" height="142" rx="12" stroke-width="1.5"/>
+
+<!-- VPS label badge straddling top-left border -->
+<rect class="vps-badge" x="28" y="188.5" width="90" height="19" rx="9.5" stroke-width="1.2"/>
+<g fill="none" class="str-b" stroke-width="1.3" stroke-linecap="round">
+  <rect x="36.5" y="194" width="9" height="8" rx="1.5"/>
+  <line x1="39" y1="196.7" x2="43" y2="196.7"/>
+  <line x1="39" y1="199.3" x2="43" y2="199.3"/>
+</g>
+<text class="t-main tl" x="49.5" y="201.6" font-size="10.5" font-weight="700">Linux VPS</text>
+
+<!-- Allowed arrow: Players -> nftables -->
+<line class="str-g" x1="136" y1="158" x2="136" y2="215.5" stroke-width="2.4" stroke-linecap="round"/>
+<path class="str-g" d="M130.5 210l5.5 6 5.5-6" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<rect class="halo" x="143" y="170" width="52" height="16" rx="4"/>
+<text class="acc-g tl" x="146" y="182" font-size="11" font-weight="600">allowed</text>
+
+<!-- Dropped path: Scanners -> nftables edge -->
+<line class="str-r" x1="326" y1="158" x2="326" y2="207" stroke-width="2.1" stroke-dasharray="3 4.5" stroke-linecap="round"/>
+<rect class="halo" x="262" y="170" width="55" height="16" rx="4"/>
+<text class="acc-r tr" x="314" y="182" font-size="11" font-weight="600">dropped</text>
+
+<!-- nftables firewall bar inside VPS -->
+<rect class="fw-bar" x="30" y="218" width="340" height="31" rx="7" stroke-width="1.2"/>
+<path class="fw-str" d="M47 227l6.2 2.2v4.3c0 3.5-2.5 6.3-6.2 7.5-3.7-1.2-6.2-4-6.2-7.5v-4.3L47 227z" fill="none" stroke-width="1.5" stroke-linejoin="round"/>
+<text class="t-main tl" x="59" y="237.8" font-size="12" font-weight="700">nftables</text>
+<text class="t-muted tr" x="357" y="237.5" font-size="10.5">allows listed ports · drops rest</text>
+
+<!-- Red stop X badge right on nftables top edge -->
+<circle class="drop-bg" cx="326" cy="218" r="10" stroke-width="1.7"/>
+<path class="str-r" d="M322.2 214.2l7.6 7.6M329.8 214.2l-7.6 7.6" fill="none" stroke-width="2.1" stroke-linecap="round"/>
+
+<!-- Filtered flow: nftables -> mc-proxy -->
+<line class="str-g" x1="200" y1="249" x2="200" y2="266.5" stroke-width="2.2" stroke-linecap="round"/>
+<path class="str-g" d="M195.2 261.5l4.8 5.2 4.8-5.2" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+<!-- mc-proxy hero card -->
+<rect class="proxy-box" x="30" y="269" width="340" height="57" rx="9" stroke-width="1.7"/>
+<g class="str-b" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="44" y="286.5" width="22" height="22" rx="5.5"/>
+  <path d="M49.5 294h11M57.5 291l3 3-3 3"/>
+  <path d="M60.5 301h-11M52.5 298l-3 3 3 3"/>
+</g>
+<text class="t-main tl" x="77" y="294.5" font-size="16" font-weight="700">mc-proxy</text>
+<text class="t-muted tl" x="77" y="313" font-size="11.5">Rust reverse proxy · validates &amp; forwards</text>
+
+<!-- WireGuard traffic arrow (down) -->
+<line class="str-b" x1="200" y1="340" x2="200" y2="429" stroke-width="2.6" stroke-linecap="round"/>
+<path class="str-b" d="M194 423.5l6 6.2 6-6.2" fill="none" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+<!-- Padlock badge centered on tunnel pipe -->
+<rect class="wg-lock" x="186" y="374" width="28" height="26" rx="7" stroke-width="1.5"/>
+<g class="str-b" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="194.5" y="385.5" width="11" height="8.5" rx="2"/>
+  <path d="M196.8 385.5v-2.4a3.2 3.2 0 0 1 6.4 0v2.4"/>
+</g>
+
+<!-- Left side of WireGuard tunnel: endpoints & label -->
+<rect class="pill-b" x="92" y="346" width="76" height="19" rx="5" stroke-width="1"/>
+<text class="mono pill-bt tc" x="130" y="359.3" font-size="10.5" font-weight="600">10.10.0.1</text>
+
+<rect class="halo" x="76" y="371" width="94" height="32" rx="4"/>
+<text class="acc-b tr" x="168" y="385" font-size="13" font-weight="700">WireGuard</text>
+<text class="t-muted tr" x="168" y="400" font-size="10.5">encrypted tunnel</text>
+
+<rect class="pill-b" x="92" y="409" width="76" height="19" rx="5" stroke-width="1"/>
+<text class="mono pill-bt tc" x="130" y="422.3" font-size="10.5" font-weight="600">10.10.0.2</text>
+
+<!-- Right side of WireGuard tunnel: opened by home server -->
+<line class="str-up" x1="234" y1="427" x2="234" y2="349" stroke-width="1.8" stroke-dasharray="3.5 3.5" stroke-linecap="round"/>
+<path class="str-up" d="M229.5 353.5l4.5-5 4.5 5" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<rect class="halo" x="242" y="371" width="90" height="32" rx="4"/>
+<text class="t-up tl" x="246" y="385" font-size="11.5" font-weight="600">opened by</text>
+<text class="t-up tl" x="246" y="400" font-size="11.5" font-weight="600">home server</text>
+
+<!-- Home server container -->
+<rect class="home-box" x="16" y="434" width="368" height="92" rx="12" stroke-width="1.5"/>
+<g fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+  <path class="fw-str" d="M31 459l8.5-7 8.5 7"/>
+  <path class="fw-str" d="M33.5 457.5v8.5h12v-8.5"/>
+</g>
+<text class="t-main tl" x="55" y="464.5" font-size="14.5" font-weight="700">Home server</text>
+
+<!-- No port forwarding badge -->
+<rect class="badge-ok" x="206" y="448.5" width="164" height="22" rx="11" stroke-width="1.2"/>
+<path class="str-ok" d="M225.5 459.8l2.5 2.5 5-5" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+<text class="badge-okt tl" x="238" y="463.2" font-size="10.5" font-weight="600">No port forwarding</text>
+
+<!-- Service chips -->
+<rect class="chip" x="30" y="483" width="79" height="29" rx="6.5" stroke-width="1.1"/>
+<text class="chip-t tc" x="69.5" y="501.5" font-size="12" font-weight="600">Paper</text>
+
+<rect class="chip" x="117" y="483" width="79" height="29" rx="6.5" stroke-width="1.1"/>
+<text class="chip-t tc" x="156.5" y="501.5" font-size="12" font-weight="600">Geyser</text>
+
+<rect class="chip" x="204" y="483" width="79" height="29" rx="6.5" stroke-width="1.1"/>
+<text class="chip-t tc" x="243.5" y="501.5" font-size="12" font-weight="600">modded</text>
+
+<rect class="chip" x="291" y="483" width="79" height="29" rx="6.5" stroke-width="1.1"/>
+<text class="chip-t tc" x="330.5" y="501.5" font-size="12" font-weight="600">voice</text>
 </svg>
