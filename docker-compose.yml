@@ -2,7 +2,7 @@ services:
   mc-proxy:
     build: .
     # To build it yourself instead, see docs/DEPLOYMENT.md, step 5.
-    image: ghcr.io/ike2117/mc-proxy:0.1.0
+    image: ghcr.io/ike2117/mc-proxy:0.2.0
     container_name: mc-proxy
     restart: unless-stopped
     network_mode: host
